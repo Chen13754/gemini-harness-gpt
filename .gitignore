@@ -1,0 +1,20 @@
+# OS and editor artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Logs, temporary files, and local secrets
+*.log
+*.tmp
+*.jsonl
+*.bak
+.env
+.env.*
+local-config.json
+scratch/
+temp/
+tmp/

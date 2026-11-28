@@ -35,6 +35,7 @@ flowchart TD
   - 在脚本内部逐行流式解析 `codex exec --json`，吞掉冗长的工具调用日志和噪音警告，只把 `STATUS`、`THREAD_ID`、`MODEL`、`EFFORT`、`EXIT_CODE` 和精简最终答复（或有上限的错误摘要）回传给 Gemini。
   - 彻底解决 Windows PowerShell 5.1 下非交互终端 stdin 阻塞与中文 UTF-8 乱码问题。
   - 支持按 `THREAD_ID` 续聊、续聊中途切换模型/思考深度、`-TimeoutSeconds` 超时终止与临时文件清理，以及多路并发安全。
+  - **旁路本地 Token 小账本与按需查账（`codex-usage.ps1`）**：每次调用静默向 `$HOME\.gemini\codex-partner\usage.jsonl` 追加一行极简用量记录（模型、思考深度、耗时、输入/缓存/输出/推理 Token），日常不回传给 Gemini、零额外上下文负担；想看消耗时直接问 Gemini“今天/刚才用了多少 Codex token”，或直接运行 `codex-usage.ps1` 即可汇总。
 - **建造者–审查者隔离（Milestone Builder–Verifier Split）**：明确大工程默认交给 `sol` 实现；每当一个完整小模块完工或到达阶段交付节点，由 Gemini 新开一个干净只读的 `astra` 会话独立排查逻辑漏洞和边界隐患，避免“自己审自己”的盲区。
 - **多路安全并行**：支持同时在后台并行跑多路不同模型的 Codex（多路只读、一写多读，或在 Git 仓库中配合 `-Worktree` 实现隔离并行写入）。
 
@@ -90,6 +91,7 @@ Gemini 会加载技能、用一句话报出当前默认模型与思考深度，�
    - `CODEX_PARTNER_ASTRA_MODEL`（覆盖 `-Tier astra` 对应的模型名）
    - `CODEX_PARTNER_DEFAULT_EFFORT`（覆盖档位默认思考深度：`low` / `medium` / `high` / `xhigh`）
    - `CODEX_EXE_PATH`（可选，手动指定 `codex.exe` 路径）
+   - `CODEX_PARTNER_USAGE_LOG`（可选，自定义本地 Token 账本 JSONL 路径，设为 `off` 可关闭记录）
 3. **调用脚本时直接传参**：显式传入 `-Model <模型名>` 和/或 `-ReasoningEffort <档位>`，优先级始终高于 `-Tier` 和环境变量。
 
 ---
@@ -105,7 +107,8 @@ gemini-harness-gpt/
 ├── skill/
 │   ├── SKILL.md                 # Antigravity 全局协作手册
 │   └── scripts/
-│       └── codex-bridge.ps1     # Windows PowerShell 5.1+ 流式桥接脚本
+│       ├── codex-bridge.ps1     # Windows PowerShell 5.1+ 流式桥接脚本
+│       └── codex-usage.ps1      # 按需统计本地 Codex Token 消耗的查询脚本
 └── tests/
     └── codex-bridge.Tests.ps1   # 离线模拟自动化测试套件（不消耗真实额度）
 ```
@@ -125,6 +128,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\codex-bridge.Tests.p
 ## 安全与隐私说明
 
 - `codex-bridge.ps1` 不会保存任何密钥，也不会修改 `~/.codex/config.toml` 或登录凭证文件，仅复用你本机已有的 Codex 登录态；需要注意的是，常规 `codex exec` 会按 Codex 默认行为在本地 `~/.codex/` 记录会话历史以支持 `THREAD_ID` 续聊。
+- Token 用量小账本默认写入用户本机的 `$HOME\.gemini\codex-partner\usage.jsonl`（位于业务代码仓之外），只记录精简元数据（时间、项目目录名、会话 ID、模型/思考深度、耗时与单次增量 Token，不保存提示词正文或完整本机绝对路径）；如需自定义路径可通过 `-UsageLogPath` 或 `CODEX_PARTNER_USAGE_LOG` 指定（请避免指向公开 Git 仓库），也可设为 `off` 或传 `-NoUsageLog` 关闭。卸载 Skill（`install.ps1 -Uninstall`）不会删除你的历史账本。
 - `install.ps1` 内置根目录、`$HOME`、符号链接/重解析点防护以及归属标记校验，确保安装与卸载不会误覆盖或误删无关文件。
 - 续聊模式（`-ThreadId`）会强制拒绝显式传入 `-Sandbox`，避免误以为只读限制会在可写历史会话上生效。
 - 涉及敏感代码仓时，建议探索与审查一律使用 `-Sandbox read-only`，确认方案后再切到 `-Sandbox workspace-write`。

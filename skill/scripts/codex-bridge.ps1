@@ -11,7 +11,9 @@ param(
     [switch] $AsJson,
     [string] $Tier,
     [string] $ReasoningEffort,
-    [int] $TimeoutSeconds = 0
+    [int] $TimeoutSeconds = 0,
+    [string] $UsageLogPath,
+    [switch] $NoUsageLog
 )
 
 $ErrorActionPreference = 'Stop'
@@ -233,6 +235,106 @@ function Stop-CodexProcess([Diagnostics.Process] $process) {
     if (!$process.WaitForExit(2000)) { throw 'Timed out waiting for codex.exe to terminate.' }
 }
 
+function Assert-UsagePath([string] $path) {
+    $root = [IO.Path]::GetPathRoot($path)
+    if ([IO.File]::GetAttributes($root) -band [IO.FileAttributes]::ReparsePoint) { throw 'Invalid usage log root.' }
+    $components = $path.Substring($root.Length).Split('\')
+    $current = $root
+    for ($i = 0; $i -lt $components.Length; $i++) {
+        $component = $components[$i]
+        if (!$component -or $component -match ':|[. ]$') { throw 'Invalid usage log path.' }
+        $current = [IO.Path]::Combine($current, $component)
+        try { $attributes = [IO.File]::GetAttributes($current) }
+        catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { continue }
+        if (($attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            [bool]($attributes -band [IO.FileAttributes]::Directory) -ne ($i -lt $components.Length - 1)) {
+            throw 'Invalid usage log file or directory.'
+        }
+    }
+}
+
+function Read-UsageCounters($source, [string] $prefix, [switch] $AllowMissing) {
+    $counts = @{}
+    foreach ($field in $usageFields) {
+        $name = $prefix + $field
+        $value = $source.$name
+        if ($null -eq $value -and $AllowMissing -and $field -notin 'input_tokens', 'output_tokens') { $value = 0 }
+        if (($value -isnot [int] -and $value -isnot [long]) -or $value -lt 0) { return }
+        $counts[$field] = [long]$value
+    }
+    return $counts
+}
+
+function Find-UsageBaseline([IO.FileStream] $file, [string] $thread) {
+    $previous = $null
+    $reader = [IO.StreamReader]::new($file, $utf8, $true, 4096, $true)
+    try {
+        while ($null -ne ($line = $reader.ReadLine())) {
+            try {
+                if (!$line.TrimStart().StartsWith('{')) { continue }
+                $row = ConvertFrom-Json -InputObject $line
+                if (![string]::Equals($row.thread_id, $thread, [StringComparison]::Ordinal) -or $row.has_usage -eq $false) { continue }
+                $prefix = ''
+                if ($row.PSObject.Properties['thread_total_input_tokens']) { $prefix = 'thread_total_' }
+                $counts = Read-UsageCounters $row $prefix
+                if ($counts) { $previous = $counts }
+            } catch { }
+        }
+    } finally { $reader.Dispose() }
+    return $previous
+}
+
+function Add-UsageRecord([string] $path, $record, $current) {
+    $provider = $drive = $null
+    if ($path -match '^[/\\]{2}[?.][/\\]') { throw 'Invalid usage log path.' }
+    $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path, [ref]$provider, [ref]$drive)
+    if ($provider.Name -ne 'FileSystem' -or $path -match '^[/\\]{2}[?.][/\\]') { throw 'Invalid usage log path.' }
+    $path = [IO.Path]::GetFullPath($path)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $hash = [BitConverter]::ToString($sha.ComputeHash($utf8.GetBytes($path.ToUpperInvariant()))).Replace('-', '') }
+    finally { $sha.Dispose() }
+
+    $mutex = [Threading.Mutex]::new($false, "Global\codex-partner-usage-$hash")
+    $locked = $false
+    try {
+        try { $locked = $mutex.WaitOne(1500) }
+        catch [Threading.AbandonedMutexException] { $locked = $true }
+        if (!$locked) { return }
+        Assert-UsagePath $path
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+        Assert-UsagePath $path
+        $file = [IO.File]::Open($path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read)
+        try {
+            $previous = $null
+            if ($record.has_usage -and $record.mode -eq 'resume' -and $record.thread_id -and $file.Length -gt 0) {
+                $previous = Find-UsageBaseline $file $record.thread_id
+            }
+            $record.usage_basis = if ($record.mode -eq 'resume' -and !$previous) { 'thread_cumulative' } else { 'delta' }
+            $canSubtract = $null -ne $previous
+            if ($canSubtract) {
+                foreach ($field in $usageFields) {
+                    if ($current[$field] -lt $previous[$field]) { $canSubtract = $false; break }
+                }
+            }
+            foreach ($field in $usageFields) {
+                $record["thread_total_$field"] = $current[$field]
+                $record[$field] = if ($canSubtract) { $current[$field] - $previous[$field] } else { $current[$field] }
+            }
+            $record.cached_input_tokens = [Math]::Min($record.cached_input_tokens, $record.input_tokens)
+            $record.reasoning_output_tokens = [Math]::Min($record.reasoning_output_tokens, $record.output_tokens)
+            $bytes = $utf8.GetBytes((ConvertTo-Json -InputObject $record -Compress) + $newline)
+            if ($file.Length -gt 0) {
+                [void]$file.Seek(-1, [IO.SeekOrigin]::End)
+                if ($file.ReadByte() -ne 10) { $file.WriteByte(10) }
+            }
+            $file.Write($bytes, 0, $bytes.Length)
+        } finally { $file.Dispose() }
+    } finally {
+        try { if ($locked) { $mutex.ReleaseMutex() } }
+        finally { $mutex.Dispose() }
+    }
+}
+
 $exitCode = 1
 $resultThread = ''
 $resultModel = 'default'
@@ -243,6 +345,24 @@ $outputFile = $null
 $child = $null
 $childStarted = $false
 $stdin = $stdout = $stderr = $null
+$processTimer = $null
+$usagePath = $null
+$hasUsage = $false
+$usageFields = 'input_tokens', 'cached_input_tokens', 'cache_write_input_tokens', 'output_tokens', 'reasoning_output_tokens'
+$usage = @{}
+foreach ($field in $usageFields) { $usage[$field] = [long]0 }
+try {
+    if (!$NoUsageLog) {
+        if ($PSBoundParameters.ContainsKey('UsageLogPath')) { $usagePath = $UsageLogPath }
+        else {
+            $usagePath = [Environment]::GetEnvironmentVariable('CODEX_PARTNER_USAGE_LOG')
+            if ($null -eq $usagePath) { $usagePath = Join-Path $HOME '.gemini\codex-partner\usage.jsonl' }
+        }
+        if ([string]::IsNullOrWhiteSpace($usagePath) -or $usagePath.Trim() -in 'off', 'none', 'false', '0') {
+            $usagePath = $null
+        }
+    }
+} catch { $usagePath = $null }
 try {
     if ($args.Count) { throw "Unknown argument: $($args[0])" }
     if ($PSBoundParameters.ContainsKey('ThreadId')) {
@@ -440,6 +560,17 @@ try {
             switch ($event.type) {
                 'thread.started' { if ($event.thread_id) { $resultThread = $event.thread_id } }
                 'item.completed' { if ($event.item.type -eq 'agent_message') { $reply = [string]$event.item.text } }
+                'turn.completed' {
+                    try {
+                        if ($usagePath -and $event.usage) {
+                            $counts = Read-UsageCounters $event.usage '' -AllowMissing
+                            if ($counts) {
+                                $usage = $counts
+                                $hasUsage = $true
+                            }
+                        }
+                    } catch { }
+                }
                 'turn.failed'    { if ($event.error.message) { $eventError = Get-BriefError @($event.error.message) } }
                 'error'          { if ($event.message) { $eventError = Get-BriefError @($event.message) } }
             }
@@ -485,6 +616,25 @@ try {
         try { [IO.File]::Delete($outputFile) } catch {
             if ($exitCode -eq 0) { $exitCode = 1 }
             $failure = Get-BriefError @("Could not remove temporary file: $outputFile", $failure, $_.Exception.Message)
+        }
+    }
+    if ($childStarted -and $usagePath) {
+        try {
+            $record = [ordered]@{
+                timestamp = [DateTime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)
+                status = if ($exitCode -eq 0) { 'ok' } else { 'error' }
+                exit_code = $exitCode
+                mode = if ($ThreadId) { 'resume' } else { 'new' }
+                thread_id = [string]$resultThread
+                project = $directory.Name
+                model = $resultModel
+                reasoning_effort = $resultEffort
+                duration_ms = [long]$processTimer.ElapsedMilliseconds
+                has_usage = $hasUsage
+            }
+            Add-UsageRecord $usagePath $record $usage
+        } catch {
+            # The optional ledger must never alter the bridge result.
         }
     }
 }

@@ -35,6 +35,7 @@ flowchart TD
   - Streams and parses `codex exec --json` internally so massive tool-call logs never bloat Gemini's context window — returning only `STATUS`, `THREAD_ID`, `MODEL`, `EFFORT`, `EXIT_CODE`, and the concise final reply (or a bounded error summary).
   - Solves Windows PowerShell 5.1 non-TTY stdin blocking and UTF-8 / CJK encoding pitfalls cleanly.
   - Supports explicit `THREAD_ID` resumption, mid-thread model/effort switching, optional `-TimeoutSeconds` with process-tree cleanup, and safe concurrent invocations.
+  - **Silent Local Token Ledger & On-Demand Query (`codex-usage.ps1`)**: Appends one compact JSONL record per Codex run (model, effort, duration, input/cached/output/reasoning tokens) to `$HOME\.gemini\codex-partner\usage.jsonl` without polluting Gemini's context. Whenever you're curious, ask Gemini *"How many Codex tokens did we use today?"* or run `codex-usage.ps1` directly.
 - **Milestone Builder–Verifier Split**: Routine implementation runs on `sol`; when a module or milestone finishes, Gemini spins up a fresh read-only `astra` session (isolated context, no confirmation bias) to audit for bugs, edge cases, and security issues.
 - **Safe Multi-Lane Parallelism**: Run read-only analysis, audits, and implementation in parallel — or isolate concurrent writers using Codex's native `--worktree` flag.
 
@@ -90,6 +91,7 @@ You can customize models in **three ways**:
    - `CODEX_PARTNER_ASTRA_MODEL` (overrides `-Tier astra` model)
    - `CODEX_PARTNER_DEFAULT_EFFORT` (overrides default effort for tiers; `low`, `medium`, `high`, or `xhigh`)
    - `CODEX_EXE_PATH` (optional explicit path to `codex.exe`)
+   - `CODEX_PARTNER_USAGE_LOG` (optional custom path for the local usage JSONL ledger, or set to `off` to disable logging)
 3. **Direct bridge flags**: Pass `-Model <slug>` and/or `-ReasoningEffort <level>` directly to `codex-bridge.ps1` (explicit flags always take precedence over `-Tier` and environment variables).
 
 ---
@@ -105,7 +107,8 @@ gemini-harness-gpt/
 ├── skill/
 │   ├── SKILL.md                 # Antigravity global skill handbook
 │   └── scripts/
-│       └── codex-bridge.ps1     # Windows PowerShell 5.1+ streaming Codex bridge
+│       ├── codex-bridge.ps1     # Windows PowerShell 5.1+ streaming Codex bridge
+│       └── codex-usage.ps1      # On-demand local token usage summary tool
 └── tests/
     └── codex-bridge.Tests.ps1   # Offline mock test suite (no API calls required)
 ```
@@ -125,6 +128,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\codex-bridge.Tests.p
 ## Security & Privacy Notes
 
 - `codex-bridge.ps1` never stores credentials or edits `~/.codex/config.toml` or auth files; it reuses your existing local Codex login. Note that standard `codex exec` runs persist local session history under `~/.codex/` so `THREAD_ID` resumption works.
+- By default, local token usage logs are written to `$HOME\.gemini\codex-partner\usage.jsonl` (outside any project repository) and store only compact per-call metadata (timestamp, project folder name, thread ID, model/effort, duration, and per-call delta tokens — not raw prompts or full local paths). You can redirect the log via `-UsageLogPath` / `CODEX_PARTNER_USAGE_LOG` (avoid pointing it inside a public Git repo) or disable it with `CODEX_PARTNER_USAGE_LOG=off` / `-NoUsageLog`. Uninstalling the skill via `install.ps1 -Uninstall` preserves your historical ledger.
 - `install.ps1` guards against root/home/symlink paths and tracks ownership via a marker file so uninstall and updates will not overwrite or delete unrelated files.
 - Resume calls (`-ThreadId`) explicitly reject `-Sandbox` to prevent accidental false assumptions about read-only permissions on a writable session.
 - Always review sensitive repositories before running `workspace-write` delegations, and use `-Sandbox read-only` for audits and exploration.

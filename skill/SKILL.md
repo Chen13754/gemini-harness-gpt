@@ -71,7 +71,7 @@ Script path: `"$HOME\.gemini\config\skills\codex-partner\scripts\codex-bridge.ps
   - `-Tier sol | astra` (maps to `gpt-6.2-sol` / `gpt-6.2-astra` and `xhigh` by default; overridable via env vars `CODEX_PARTNER_SOL_MODEL`, `CODEX_PARTNER_ASTRA_MODEL`, `CODEX_PARTNER_DEFAULT_EFFORT`)
   - `-Model <slug>` (explicit model override)
   - `-ReasoningEffort low | medium | high | xhigh` (explicit effort override; works on both new sessions and resume)
-  - `-WorkDir <dir>`, `-Sandbox read-only | workspace-write` (new sessions only; rejected if combined with `-ThreadId`), `-ThreadId <id>` (resume), `-TimeoutSeconds <int>` (`0` = unlimited), `-CodexPath <exe>` (optional explicit executable override), `-Worktree`, `-Prompt`, `-PromptFile`, `-AsJson`.
+  - `-WorkDir <dir>`, `-Sandbox read-only | workspace-write` (new sessions only; rejected if combined with `-ThreadId`), `-ThreadId <id>` (resume), `-TimeoutSeconds <int>` (`0` = unlimited), `-CodexPath <exe>` (optional explicit executable override), `-UsageLogPath <file>` / `-NoUsageLog` (optional usage ledger controls; defaults to `$HOME\.gemini\codex-partner\usage.jsonl`, overridable or disabled via `CODEX_PARTNER_USAGE_LOG=off`), `-Worktree`, `-Prompt`, `-PromptFile`, `-AsJson`.
 
 ### Start a new task
 
@@ -94,6 +94,17 @@ Script path: `"$HOME\.gemini\config\skills\codex-partner\scripts\codex-bridge.ps
 ### Long multi-line briefs
 
 Write the brief to a temporary UTF-8 file outside the user's repository and pass `-PromptFile "<UTF8_PROMPT_FILE>"`.
+
+### Querying Codex token usage (on demand only)
+
+`codex-bridge.ps1` silently appends one compact JSONL line per Codex run to `$HOME\.gemini\codex-partner\usage.jsonl` without adding token numbers to normal bridge output. Only when the user asks how many Codex/GPT tokens were spent, run `codex-usage.ps1` and report the summary plainly:
+
+```powershell
+& "$HOME\.gemini\config\skills\codex-partner\scripts\codex-usage.ps1" -Period today
+& "$HOME\.gemini\config\skills\codex-partner\scripts\codex-usage.ps1" -Last 5
+```
+
+Supported `codex-usage.ps1` flags: `-Period today | week | month | all` (`today` = since local midnight; `week` = last 7 local calendar days including today; `month` = last 30 local calendar days including today), `-Last <int>` (scans all dates when `-Period` is omitted; filters by `-Period` first when both are passed), `-Model <filter>`, `-Project <filter>`, `-ThreadId <id>`, `-UsageLogPath <file>`, `-AsJson`.
 
 ## 6. Operational Notes
 

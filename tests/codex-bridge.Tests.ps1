@@ -8,14 +8,18 @@ if ($PSVersionTable.PSEdition -ne 'Desktop' -or $PSVersionTable.PSVersion.Minor 
 
 $repo = Split-Path -Parent $PSScriptRoot
 $bridge = Join-Path $repo 'skill\scripts\codex-bridge.ps1'
+$usageScript = Join-Path $repo 'skill\scripts\codex-usage.ps1'
 $installer = Join-Path $repo 'install.ps1'
 $skill = Join-Path $repo 'skill\SKILL.md'
 $utf8 = [Text.UTF8Encoding]::new($false, $true)
-$tempParent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+$tempParent = [IO.Path]::GetFullPath($repo)
 $testRoot = [IO.Path]::Combine($tempParent, "codex-bridge-tests-$([Guid]::NewGuid().ToString('N'))")
 $markerName = '.gemini-harness-gpt-managed'
 $bridgeTemp = Join-Path $testRoot 'bridge temp'
 $workingDir = Join-Path $testRoot 'working [dir]'
+$isolatedHome = Join-Path $testRoot 'test home'
+$isolatedLedger = Join-Path $isolatedHome '.gemini\codex-partner\usage.jsonl'
+$managedPaths = 'SKILL.md', 'scripts\codex-bridge.ps1', 'scripts\codex-usage.ps1'
 $runner = Join-Path $testRoot 'invoke-test.ps1'
 $mockSource = Join-Path $testRoot 'mock.cs'
 $mockExe = Join-Path $testRoot 'codex.exe'
@@ -53,9 +57,15 @@ function Start-ScriptCase {
         [hashtable] $Parameters = @{},
         [hashtable] $Environment = @{},
         [string[]] $Pipeline,
-        [string] $HomeDirectory
+        [string] $HomeDirectory = $isolatedHome,
+        [switch] $TrackUsage
     )
 
+    if (!$HomeDirectory) { $HomeDirectory = $isolatedHome }
+    if ($Script -eq $bridge -and !$TrackUsage) {
+        $Parameters = $Parameters.Clone()
+        $Parameters.NoUsageLog = $true
+    }
     $id = [Guid]::NewGuid().ToString('N')
     $invocationFile = Join-Path $testRoot "$id.clixml"
     $reportFile = Join-Path $testRoot "$id.json"
@@ -80,6 +90,7 @@ function Start-ScriptCase {
     $start.StandardOutputEncoding = $utf8
     $start.StandardErrorEncoding = $utf8
     $start.EnvironmentVariables['CODEX_EXE_PATH'] = $mockExe
+    $start.EnvironmentVariables['CODEX_PARTNER_USAGE_LOG'] = $isolatedLedger
     $start.EnvironmentVariables['BRIDGE_TEST_INVOCATION'] = $invocationFile
     $start.EnvironmentVariables['BRIDGE_TEST_REPORT'] = $reportFile
     $start.EnvironmentVariables['BRIDGE_TEST_MODE'] = 'echo'
@@ -122,11 +133,21 @@ function Complete-ScriptCase($case) {
     $result
 }
 
-function Invoke-BridgeCase([hashtable] $Parameters = @{}, [hashtable] $Environment = @{}, [string[]] $Pipeline) {
+function Invoke-BridgeCase([hashtable] $Parameters = @{}, [hashtable] $Environment = @{}, [string[]] $Pipeline, [switch] $TrackUsage) {
     $options = @{ AsJson = $true }
     if (!$Parameters.ContainsKey('PromptFile') -and !$Pipeline) { $options.Prompt = 'test prompt' }
     foreach ($entry in $Parameters.GetEnumerator()) { $options[$entry.Key] = $entry.Value }
-    Complete-ScriptCase (Start-ScriptCase -Script $bridge -Parameters $options -Environment $Environment -Pipeline $Pipeline)
+    Complete-ScriptCase (Start-ScriptCase -Script $bridge -Parameters $options -Environment $Environment -Pipeline $Pipeline -TrackUsage:$TrackUsage)
+}
+
+function Invoke-UsageCase([hashtable] $Parameters, [hashtable] $Environment = @{}) {
+    Complete-ScriptCase (Start-ScriptCase -Script $usageScript -Parameters $Parameters -Environment $Environment)
+}
+
+function Read-UsageResult($run) {
+    Assert-Equal $run.ExitCode 0 "usage script exit code ($($run.Errors))"
+    Assert-Equal $run.Errors '' 'usage stderr'
+    ConvertFrom-Json -InputObject $run.Output
 }
 
 function Read-BridgeResult($result, [int] $expectedCode = 0) {
@@ -164,9 +185,21 @@ function Invoke-InstallerCase([hashtable] $Parameters, [string] $HomeDirectory, 
     Complete-ScriptCase (Start-ScriptCase -Script $Script -Parameters $Parameters -HomeDirectory $HomeDirectory)
 }
 
+function New-LegacyInstallation([string] $target, [switch] $WithUnmanagedUsage) {
+    [void][IO.Directory]::CreateDirectory((Join-Path $target 'scripts'))
+    foreach ($relativePath in ($managedPaths | Select-Object -First 2)) {
+        [IO.File]::WriteAllText((Join-Path $target $relativePath), 'legacy content', $utf8)
+    }
+    [IO.File]::WriteAllText((Join-Path $target $markerName), 'gemini-harness-gpt', $utf8)
+    if ($WithUnmanagedUsage) {
+        [IO.File]::WriteAllText((Join-Path $target 'scripts\codex-usage.ps1'), 'user-owned usage', $utf8)
+    }
+}
+
 try {
     [void][IO.Directory]::CreateDirectory($bridgeTemp)
     [void][IO.Directory]::CreateDirectory($workingDir)
+    [void][IO.Directory]::CreateDirectory($isolatedHome)
     [IO.File]::WriteAllText($runner, @'
 $ErrorActionPreference = 'Stop'
 $call = Import-Clixml -LiteralPath $env:BRIDGE_TEST_INVOCATION
@@ -199,8 +232,23 @@ internal static class MockCodex
         Emit(new { type = "item.completed", item = new { type = "agent_message", text = text } });
     }
 
+    private static void Usage(long input, long cached, long written, long output, long reasoning)
+    {
+        Emit(new { type = "turn.completed", usage = new {
+            input_tokens = input, cached_input_tokens = cached, cache_write_input_tokens = written,
+            output_tokens = output, reasoning_output_tokens = reasoning
+        }});
+    }
+
     private static int Main(string[] args)
     {
+        if (args.Length == 2 && args[0] == "--abandon-mutex")
+        {
+            var mutex = Mutex.OpenExisting(args[1]);
+            mutex.WaitOne();
+            GC.KeepAlive(mutex);
+            return 0;
+        }
         if (args.Length == 1 && args[0] == "--sleep-child")
         {
             Thread.Sleep(30000);
@@ -245,6 +293,17 @@ internal static class MockCodex
             }), Utf8);
         string prompt = Utf8.GetString(bytes);
         Emit(new { type = "thread.started", thread_id = "mock-thread" });
+        if (mode == "usage" || mode == "multi-usage" || mode == "error-with-usage")
+            Usage(22743, 15488, 0, 12, 3);
+        if (mode == "multi-usage")
+        {
+            Emit(new { type = "turn.completed" });
+            Usage(3000000000L, 15519, 4, 20, 8);
+        }
+        if (mode == "usage-100") Usage(100, 60, 10, 20, 8);
+        if (mode == "usage-130") Usage(130, 80, 13, 25, 10);
+        if (mode == "usage-150") Usage(150, 90, 13, 29, 13);
+        if (mode == "usage-clamp") Usage(130, 100, 13, 25, 20);
         switch (mode)
         {
             case "timeout":
@@ -260,6 +319,7 @@ internal static class MockCodex
                 Reply(prompt);
                 Emit(new { type = "item.completed", item = new { type = "command_execution", text = "tool noise" } });
                 break;
+            case "error-with-usage":
             case "error":
                 Console.Error.WriteLine("Under-development features enabled: local_thread_store_compression");
                 Console.Error.WriteLine("WARNING: proceeding, even though we could not create PATH aliases");
@@ -290,10 +350,19 @@ internal static class MockCodex
 }
 '@, $utf8)
     $compiler = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'csc.exe'
-    $compilerOutput = & $compiler /nologo /target:exe "/out:$mockExe" /reference:System.Web.Extensions.dll $mockSource 2>&1
-    Assert-True ($LASTEXITCODE -eq 0 -and [IO.File]::Exists($mockExe)) "Could not build offline mock: $compilerOutput"
+    $previousTemp = $env:TEMP
+    $previousTmp = $env:TMP
+    try {
+        $env:TEMP = $bridgeTemp
+        $env:TMP = $bridgeTemp
+        $compilerOutput = & $compiler /nologo /target:exe "/out:$mockExe" /reference:System.Web.Extensions.dll $mockSource 2>&1
+        Assert-True ($LASTEXITCODE -eq 0 -and [IO.File]::Exists($mockExe)) "Could not build offline mock: $compilerOutput"
+    } finally {
+        $env:TEMP = $previousTemp
+        $env:TMP = $previousTmp
+    }
 
-    foreach ($file in $bridge, $installer, $PSCommandPath) {
+    foreach ($file in $bridge, $usageScript, $installer, $PSCommandPath) {
         Test-Case ("Windows PowerShell 5.1 AST and UTF-8 - " + [IO.Path]::GetFileName($file)) {
             $tokens = $null
             $parseErrors = $null
@@ -517,25 +586,421 @@ internal static class MockCodex
         Assert-True (![IO.File]::Exists($run.Report.outputFile)) 'Timed-out reply file was not removed.'
         Assert-Equal (@(Get-ChildItem -LiteralPath $bridgeTemp -Force).Count) 0 'temporary file count'
     }
+    Test-Case 'Single-turn ledger has the expected fields and preserves JSON stdout' {
+        $path = Join-Path $testRoot 'ledger\single.jsonl'
+        $baseline = Invoke-BridgeCase @{ Tier = 'sol'; WorkDir = $workingDir }
+        $run = Invoke-BridgeCase -Parameters @{ Tier = 'sol'; WorkDir = (Join-Path $workingDir '.'); UsageLogPath = $path } `
+            -Environment @{ BRIDGE_TEST_MODE = 'usage'; CODEX_PARTNER_USAGE_LOG = 'off' } -TrackUsage
+        [void](Read-BridgeResult $run)
+        Assert-Equal $run.Output $baseline.Output 'JSON stdout with logging enabled'
+        $lines = [IO.File]::ReadAllLines($path, $utf8)
+        Assert-Equal $lines.Count 1 'ledger line count'
+        Assert-Equal ([IO.File]::ReadAllBytes($path)[0]) 0x7B 'first byte of BOM-free ledger'
+        $row = ConvertFrom-Json -InputObject $lines[0]
+        Assert-True ($row.timestamp -cmatch '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$') 'Expected an ISO-8601 UTC timestamp.'
+        Assert-True ($row.duration_ms -is [ValueType] -and $row.duration_ms -ge 0) 'Expected a nonnegative numeric duration.'
+        Assert-True ($row.has_usage -is [bool] -and $row.has_usage) 'Expected a true Boolean usage flag.'
+        $expected = @{
+            status = 'ok'; exit_code = 0; mode = 'new'; thread_id = 'mock-thread'; project = 'working [dir]'; usage_basis = 'delta'
+            model = 'gpt-6.2-sol'; reasoning_effort = 'xhigh'; input_tokens = 22743; cached_input_tokens = 15488
+            cache_write_input_tokens = 0; output_tokens = 12; reasoning_output_tokens = 3
+            thread_total_input_tokens = 22743; thread_total_cached_input_tokens = 15488; thread_total_cache_write_input_tokens = 0
+            thread_total_output_tokens = 12; thread_total_reasoning_output_tokens = 3
+        }
+        Assert-Equal @($row.PSObject.Properties).Count ($expected.Count + 3) 'ledger field count'
+        foreach ($entry in $expected.GetEnumerator()) { Assert-Equal $row.($entry.Key) $entry.Value "ledger field $($entry.Key)" }
+        Assert-True (!$row.PSObject.Properties['workdir'] -and !$lines[0].Contains($testRoot.Replace('\', '\\'))) 'Ledger leaked the working directory path.'
+    }
+
+    Test-Case 'Multiple turns keep the last 64-bit cumulative snapshot and preserve text stdout' {
+        $path = Join-Path $testRoot 'multi.jsonl'
+        $parameters = @{ AsJson = $false; ThreadId = 'earlier-thread'; Model = 'custom-model'; ReasoningEffort = 'low' }
+        $baseline = Invoke-BridgeCase $parameters
+        $run = Invoke-BridgeCase -Parameters $parameters -Environment @{ CODEX_PARTNER_USAGE_LOG = $path; BRIDGE_TEST_MODE = 'multi-usage' } -TrackUsage
+        Assert-Equal $run.ExitCode 0 'bridge exit code'
+        Assert-Equal $run.Errors '' 'bridge stderr'
+        Assert-Equal $run.Output $baseline.Output 'plain stdout with logging enabled'
+        $rows = [IO.File]::ReadAllLines($path, $utf8)
+        Assert-Equal $rows.Count 1 'rows per invocation'
+        $row = ConvertFrom-Json -InputObject $rows[0]
+        Assert-Equal $row.has_usage $true 'usage flag'
+        Assert-Equal $row.mode 'resume' 'resume mode'
+        Assert-Equal $row.model 'custom-model' 'resume model'
+        Assert-Equal $row.reasoning_effort 'low' 'resume effort'
+        Assert-Equal $row.usage_basis 'thread_cumulative' 'resume without baseline'
+        Assert-Equal $row.input_tokens 3000000000L 'last cumulative input'
+        Assert-Equal $row.thread_total_input_tokens 3000000000L 'saved cumulative input'
+        Assert-Equal $row.cached_input_tokens 15519 'last cumulative cached input'
+        Assert-Equal $row.cache_write_input_tokens 4 'last cumulative cache writes'
+        Assert-Equal $row.output_tokens 20 'last cumulative output'
+        Assert-Equal $row.reasoning_output_tokens 8 'last cumulative reasoning output'
+    }
+
+    Test-Case 'Same-day and cross-day resumes record only the increment from the latest snapshot' {
+        $path = Join-Path $testRoot 'resume.jsonl'
+        $run = Invoke-BridgeCase -Parameters @{ UsageLogPath = $path } -Environment @{ BRIDGE_TEST_MODE = 'usage-100' } -TrackUsage
+        [void](Read-BridgeResult $run)
+        $first = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path, $utf8))
+        Assert-Equal $first.input_tokens 100 'new session input'
+        $first.timestamp = [DateTime]::Today.AddDays(-1).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+        [IO.File]::WriteAllLines($path, @((ConvertTo-Json -InputObject $first -Compress)), $utf8)
+        $parameters = @{ UsageLogPath = $path; ThreadId = $first.thread_id }
+        $run = Invoke-BridgeCase -Parameters $parameters -Environment @{ BRIDGE_TEST_MODE = 'usage-130' } -TrackUsage
+        [void](Read-BridgeResult $run)
+        $rows = @([IO.File]::ReadAllLines($path, $utf8) | ForEach-Object { ConvertFrom-Json -InputObject $_ })
+        Assert-Equal $rows[1].usage_basis 'delta' 'cross-day delta basis'
+        Assert-Equal $rows[1].input_tokens 30 'cross-day input delta'
+        Assert-Equal $rows[1].cached_input_tokens 20 'cross-day cached delta'
+        Assert-Equal $rows[1].cache_write_input_tokens 3 'cross-day cache-write delta'
+        Assert-Equal $rows[1].output_tokens 5 'cross-day output delta'
+        Assert-Equal $rows[1].reasoning_output_tokens 2 'cross-day reasoning delta'
+        Assert-Equal $rows[1].thread_total_input_tokens 130 'cross-day thread total'
+        $all = Read-UsageResult (Invoke-UsageCase @{ UsageLogPath = $path; Period = 'all'; AsJson = $true })
+        Assert-Equal $all.input_tokens 130 'all-days input after 100 then 130'
+        $run = Invoke-BridgeCase -Parameters $parameters -Environment @{ BRIDGE_TEST_MODE = 'usage-150' } -TrackUsage
+        [void](Read-BridgeResult $run)
+        $rows = @([IO.File]::ReadAllLines($path, $utf8) | ForEach-Object { ConvertFrom-Json -InputObject $_ })
+        Assert-Equal $rows[2].input_tokens 20 'same-day input delta'
+        $local = Read-UsageResult (Invoke-UsageCase @{ UsageLogPath = $path; Period = 'today'; AsJson = $true })
+        Assert-Equal $local.calls 2 'today calls'
+        Assert-Equal $local.input_tokens 50 'today input across both resumes'
+    }
+
+    Test-Case 'Resume uses legacy baselines, skips rows without usage, and clamps inverted deltas' {
+        $path = Join-Path $testRoot 'legacy-resume.jsonl'
+        $legacy = '{"thread_id":"mock-thread","has_usage":true,"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":10,"output_tokens":20,"reasoning_output_tokens":1}'
+        [IO.File]::WriteAllLines($path, @($legacy, 'broken row'), $utf8)
+        $parameters = @{ UsageLogPath = $path; ThreadId = 'mock-thread' }
+        $run = Invoke-BridgeCase -Parameters $parameters -TrackUsage
+        [void](Read-BridgeResult $run)
+        $run = Invoke-BridgeCase -Parameters $parameters -Environment @{ BRIDGE_TEST_MODE = 'usage-clamp' } -TrackUsage
+        [void](Read-BridgeResult $run)
+        $rows = [IO.File]::ReadAllLines($path, $utf8)
+        $row = ConvertFrom-Json -InputObject $rows[-1]
+        Assert-Equal $row.usage_basis 'delta' 'legacy baseline basis'
+        Assert-Equal $row.input_tokens 30 'input delta from legacy counters'
+        Assert-Equal $row.cached_input_tokens 30 'cached delta clamped to input'
+        Assert-Equal $row.reasoning_output_tokens 5 'reasoning delta clamped to output'
+        Assert-Equal $row.thread_total_cached_input_tokens 100 'original cached snapshot'
+        Assert-Equal $row.thread_total_reasoning_output_tokens 20 'original reasoning snapshot'
+        $run = Invoke-BridgeCase -Parameters $parameters -Environment @{ BRIDGE_TEST_MODE = 'usage-100' } -TrackUsage
+        [void](Read-BridgeResult $run)
+        $rows = [IO.File]::ReadAllLines($path, $utf8)
+        $row = ConvertFrom-Json -InputObject $rows[-1]
+        Assert-Equal $row.input_tokens 100 'fresh value after a counter reset'
+        Assert-Equal $row.thread_total_input_tokens 100 'new baseline after a counter reset'
+        Assert-Equal $row.usage_basis 'delta' 'basis for a reset with a known baseline'
+    }
+
+    Test-Case 'Ledger records launched failures and missing usage, and ignores validation failures' {
+        $path = Join-Path $testRoot 'failure.jsonl'
+        $parameters = @{ UsageLogPath = $path }
+        $invalid = Invoke-BridgeCase -Parameters @{ UsageLogPath = $path; Tier = 'invalid' } -TrackUsage
+        [void](Read-BridgeResult $invalid 1)
+        Assert-True (![IO.File]::Exists($path)) 'Validation failure created a ledger.'
+        foreach ($mode in 'error-with-usage', 'error') {
+            $run = Invoke-BridgeCase -Parameters $parameters -Environment @{ BRIDGE_TEST_MODE = $mode } -TrackUsage
+            [void](Read-BridgeResult $run 23)
+        }
+        $rows = @([IO.File]::ReadAllLines($path, $utf8) | ForEach-Object { ConvertFrom-Json -InputObject $_ })
+        Assert-Equal $rows.Count 2 'launched failure rows'
+        Assert-Equal $rows[0].status 'error' 'ledger failure status'
+        Assert-Equal $rows[0].exit_code 23 'ledger failure exit code'
+        Assert-Equal $rows[0].has_usage $true 'usage on failed run'
+        Assert-Equal $rows[1].has_usage $false 'missing usage on failed run'
+        Assert-Equal $rows[1].input_tokens 0 'missing input count'
+        Assert-Equal $rows[1].output_tokens 0 'missing output count'
+    }
+
+    Test-Case 'Ledger controls disable writes and honor the isolated default path' {
+        $path = Join-Path $testRoot 'disabled.jsonl'
+        foreach ($option in 'off', 'none', 'false', '0', ' ') {
+            $run = Invoke-BridgeCase -Parameters @{ UsageLogPath = $option } -Environment @{ CODEX_PARTNER_USAGE_LOG = $path } -TrackUsage
+            [void](Read-BridgeResult $run)
+        }
+        $run = Invoke-BridgeCase -Parameters @{ UsageLogPath = $path; NoUsageLog = $true } -TrackUsage
+        [void](Read-BridgeResult $run)
+        $run = Invoke-BridgeCase -Environment @{ CODEX_PARTNER_USAGE_LOG = 'off' } -TrackUsage
+        [void](Read-BridgeResult $run)
+        Assert-True (![IO.File]::Exists($path) -and ![IO.File]::Exists($isolatedLedger)) 'Disabled logging wrote a ledger.'
+        try {
+            $run = Invoke-BridgeCase -Environment @{ CODEX_PARTNER_USAGE_LOG = $null } -TrackUsage
+            [void](Read-BridgeResult $run)
+            $row = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($isolatedLedger, $utf8))
+            Assert-Equal $row.has_usage $false 'default ledger missing usage flag'
+            $query = Invoke-UsageCase @{ AsJson = $true; Period = 'all' } @{ CODEX_PARTNER_USAGE_LOG = 'off' }
+            Assert-Equal (Read-UsageResult $query).calls 1 'query fallback to default ledger'
+        } finally { [IO.File]::Delete($isolatedLedger) }
+    }
+
+    Test-Case 'Locked, invalid, and directory ledger paths fail silently' {
+        $path = Join-Path $testRoot 'locked-ledger.jsonl'
+        $baseline = Invoke-BridgeCase @{ AsJson = $false }
+        $failure = Invoke-BridgeCase -Environment @{ BRIDGE_TEST_MODE = 'error-with-usage' }
+        $lock = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        try {
+            foreach ($destination in $path, $workingDir, (Join-Path $path 'nested.jsonl')) {
+                $run = Invoke-BridgeCase -Parameters @{ AsJson = $false; UsageLogPath = $destination } -TrackUsage
+                Assert-Equal $run.ExitCode 0 'bridge exit code'
+                Assert-Equal $run.Errors '' 'bridge stderr'
+                Assert-Equal $run.Output $baseline.Output 'text output when ledger path fails'
+            }
+            $run = Invoke-BridgeCase -Parameters @{ UsageLogPath = $path } -Environment @{ BRIDGE_TEST_MODE = 'error-with-usage' } -TrackUsage
+            [void](Read-BridgeResult $run 23)
+            Assert-Equal $run.Output $failure.Output 'failure output when ledger cannot be written'
+            Assert-Equal $lock.Length 0 'locked file unchanged'
+        } finally { $lock.Dispose() }
+    }
+
+    Test-Case 'Concurrent appends share a normalized ledger path and preserve every row' {
+        $path = Join-Path $testRoot 'concurrent.jsonl'
+        $alternate = [IO.Path]::Combine($testRoot, 'unused\..\CONCURRENT.jsonl')
+        $runs = @(1..6 | ForEach-Object {
+            $destination = if ($_ % 2) { $path } else { $alternate }
+            Start-ScriptCase -Script $bridge -Parameters @{ AsJson = $true; Prompt = 'concurrent'; Model = "model-$_"; UsageLogPath = $destination } `
+                -Environment @{ BRIDGE_TEST_MODE = 'multi-usage' } -TrackUsage
+        })
+        foreach ($run in $runs) { [void](Read-BridgeResult (Complete-ScriptCase $run)) }
+        $rows = @([IO.File]::ReadAllLines($path, $utf8) | ForEach-Object { ConvertFrom-Json -InputObject $_ })
+        Assert-Equal $rows.Count $runs.Count 'concurrent ledger rows'
+        Assert-Equal (($rows.model | Sort-Object) -join ',') 'model-1,model-2,model-3,model-4,model-5,model-6' 'unique concurrent records'
+        foreach ($row in $rows) { Assert-Equal $row.input_tokens 3000000000L 'intact concurrent usage count' }
+    }
+
+    Test-Case 'Appending after a line without a newline preserves JSONL boundaries' {
+        $path = Join-Path $testRoot 'missing-newline.jsonl'
+        [IO.File]::WriteAllText($path, '{"previous":true}', $utf8)
+        $run = Invoke-BridgeCase -Parameters @{ UsageLogPath = $path } -TrackUsage
+        [void](Read-BridgeResult $run)
+        $rows = [IO.File]::ReadAllLines($path, $utf8)
+        Assert-Equal $rows.Count 2 'ledger line count'
+        Assert-Equal $rows[0] '{"previous":true}' 'previous ledger row'
+        Assert-Equal (ConvertFrom-Json -InputObject $rows[1]).status 'ok' 'appended ledger row'
+    }
+
+    Test-Case 'Ledger mutex contention times out silently and abandoned locks recover' {
+        $path = Join-Path $testRoot 'abandoned.jsonl'
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $hash = [BitConverter]::ToString($sha.ComputeHash($utf8.GetBytes($path.ToUpperInvariant()))).Replace('-', '') }
+        finally { $sha.Dispose() }
+        $name = "Global\codex-partner-usage-$hash"
+        $mutex = [Threading.Mutex]::new($false, $name)
+        try {
+            Assert-True ($mutex.WaitOne(0)) 'Could not acquire the fixture mutex.'
+            try {
+                $case = Start-ScriptCase -Script $bridge -Parameters @{ Prompt = 'test prompt'; AsJson = $true; UsageLogPath = $path } -TrackUsage
+                $deadline = [Diagnostics.Stopwatch]::StartNew()
+                while (![IO.File]::Exists($case.ReportFile) -and !$case.Process.HasExited -and $deadline.ElapsedMilliseconds -lt 10000) {
+                    Start-Sleep -Milliseconds 20
+                }
+                Assert-True ([IO.File]::Exists($case.ReportFile)) 'Contended bridge did not reach the mock.'
+                Assert-True ($case.Process.WaitForExit(4300)) 'Contended bridge exceeded the ledger lock timeout plus cleanup allowance.'
+                [void](Read-BridgeResult (Complete-ScriptCase $case))
+                Assert-True (![IO.File]::Exists($path)) 'Contended bridge wrote without the lock.'
+            } finally { $mutex.ReleaseMutex() }
+            & $mockExe '--abandon-mutex' $name
+            Assert-Equal $LASTEXITCODE 0 'mutex fixture exit code'
+            $run = Invoke-BridgeCase -Parameters @{ UsageLogPath = $path } -TrackUsage
+            [void](Read-BridgeResult $run)
+            Assert-Equal (ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path, $utf8))).status 'ok' 'ledger row after abandoned lock'
+        } finally { $mutex.Dispose() }
+    }
+
+    Test-Case 'Ledger paths reject reparse points both at the leaf and in an ancestor' {
+        $backing = Join-Path $testRoot 'ledger junction backing'
+        $link = Join-Path $testRoot 'ledger junction'
+        [void][IO.Directory]::CreateDirectory($backing)
+        [void](New-Item -ItemType Junction -Path $link -Target $backing)
+        try {
+            Assert-True ([bool]([IO.File]::GetAttributes($link) -band [IO.FileAttributes]::ReparsePoint)) 'Missing junction attribute.'
+            foreach ($path in $link, (Join-Path $link 'nested\usage.jsonl')) {
+                $run = Invoke-BridgeCase -Parameters @{ UsageLogPath = $path } -TrackUsage
+                [void](Read-BridgeResult $run)
+            }
+            Assert-Equal @(Get-ChildItem -LiteralPath $backing -Force).Count 0 'junction backing directory entries'
+        } finally { [IO.Directory]::Delete($link, $false) }
+    }
+
+    $queryPath = Join-Path $testRoot 'query.jsonl'
+    $alpha = 'Alpha-' + [char]0x4E2D
+    $today = [DateTime]::Today
+    $fixtures = @(
+        @{ days = 0; thread = 'today'; model = 'gpt-6.2-sol'; project = $alpha; input = 1000; cached = 750; output = 100; reasoning = 25 }
+        @{ days = -30; thread = 'old'; model = 'other'; project = 'Old'; input = 900; cached = 90; output = 90; reasoning = 9 }
+        @{ days = -6; thread = 'week-edge'; model = 'other'; project = 'Week'; input = 200; cached = 100; output = 20; reasoning = 5 }
+        @{ days = -1; thread = 'yesterday'; model = 'gpt-6.2-astra'; project = 'Beta'; input = 300; cached = 200; output = 50; reasoning = 20 }
+        @{ days = -29; thread = 'month-edge'; model = 'gpt-6.2-sol'; project = 'Month'; input = 400; cached = 200; output = 60; reasoning = 15 }
+        @{ days = -7; thread = 'outside-week'; model = 'gpt-6.2-astra'; project = 'Outside'; input = 300; cached = 120; output = 30; reasoning = 9 }
+    )
+    $fixtureLines = @(foreach ($fixture in $fixtures) {
+        ConvertTo-Json -Compress -InputObject @{
+            timestamp = $today.AddDays($fixture.days).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+            model = $fixture.model; project = $fixture.project; workdir = (Join-Path $testRoot ($fixture.project + 'Workspace'))
+            thread_id = $fixture.thread; status = if ($fixture.days -eq -1) { 'error' } else { 'ok' }
+            duration_ms = 123; has_usage = $true; cache_write_input_tokens = 8
+            input_tokens = $fixture.input; cached_input_tokens = $fixture.cached; output_tokens = $fixture.output; reasoning_output_tokens = $fixture.reasoning
+        }
+    })
+    [IO.File]::WriteAllLines($queryPath, ($fixtureLines + 'broken json' + '{"timestamp":"invalid","status":"ok"}'), $utf8)
+
+    Test-Case 'Usage date windows use inclusive local-day starts' {
+        $expected = [ordered]@{ today = 1; week = 3; month = 5; all = 6 }
+        foreach ($period in $expected.Keys) {
+            $result = Read-UsageResult (Invoke-UsageCase @{ AsJson = $true; Period = $period; UsageLogPath = $queryPath })
+            Assert-Equal $result.period $period 'selected period'
+            Assert-Equal $result.calls $expected[$period] "$period calls"
+            Assert-Equal $result.skipped_lines 2 'invalid ledger lines'
+        }
+    }
+
+    Test-Case 'Last counts and lists only recent matching records across midnight' {
+        $result = Read-UsageResult (Invoke-UsageCase @{ AsJson = $true; Last = 2; UsageLogPath = $queryPath })
+        Assert-Equal $result.period 'all' 'implicit period when Last is present'
+        Assert-Equal $result.calls 2 'limited call count'
+        Assert-Equal $result.succeeded 1 'limited succeeded count'
+        Assert-Equal $result.failed 1 'limited failed count'
+        Assert-Equal $result.duration_ms 246 'limited summed duration'
+        Assert-Equal $result.total_tokens 1450 'limited token sum'
+        Assert-Equal ($result.recent.thread_id -join ',') 'today,yesterday' 'recent records by timestamp'
+        $todayOnly = Read-UsageResult (Invoke-UsageCase @{ AsJson = $true; Last = 2; Period = 'today'; UsageLogPath = $queryPath })
+        Assert-Equal $todayOnly.recent.Count 1 'Last with an explicit period'
+    }
+
+    Test-Case 'Usage filters by model, project name, and exact thread while ignoring old workdir' {
+        $checks = @(
+            @{ filter = @{ Model = 'SOL' }; calls = 2 }, @{ filter = @{ Model = 'gpt-6.2-astra' }; calls = 2 },
+            @{ filter = @{ Project = 'alpha' }; calls = 1 }, @{ filter = @{ Project = 'BETAWORKSPACE' }; calls = 0 },
+            @{ filter = @{ ThreadId = 'yesterday' }; calls = 1 }, @{ filter = @{ ThreadId = 'yester' }; calls = 0 }
+        )
+        foreach ($check in $checks) {
+            $parameters = @{ AsJson = $true; Period = 'all' } + $check.filter
+            $result = Read-UsageResult (Invoke-UsageCase $parameters @{ CODEX_PARTNER_USAGE_LOG = $queryPath })
+            Assert-Equal $result.calls $check.calls "filter $($check.filter.Keys)"
+        }
+    }
+
+    Test-Case 'Usage counts token subsets once and formats compact UTF-8 summaries' {
+        $result = Read-UsageResult (Invoke-UsageCase @{ AsJson = $true; UsageLogPath = $queryPath })
+        Assert-Equal $result.cached_input_percent 75 'cache rate'
+        Assert-Equal $result.reasoning_output_percent 25 'reasoning share'
+        Assert-Equal $result.cache_write_input_tokens 8 'cache write field'
+        Assert-Equal $result.total_tokens 1100 'input plus output only'
+        Assert-Equal $result.by_model[0].model 'gpt-6.2-sol' 'model group name'
+        Assert-Equal $result.by_model[0].total_tokens 1100 'model group tokens'
+        $result = Read-UsageResult (Invoke-UsageCase @{ AsJson = $true; Period = 'all'; UsageLogPath = $queryPath })
+        Assert-Equal $result.project_count 6 'distinct project count'
+        Assert-Equal $result.by_project.Count 5 'top project limit'
+        Assert-Equal $result.by_project[0].project $alpha 'top project'
+        $text = Invoke-UsageCase @{ Last = 2; UsageLogPath = $queryPath }
+        Assert-Equal $text.ExitCode 0 'text query exit code'
+        Assert-Equal $text.Errors '' 'text query stderr'
+        foreach ($part in 'Codex usage (all, all dates)', 'Input:', 'Output:', 'Total:', 'Models:', 'Projects:', 'Recent (2)', $alpha, 'Skipped invalid lines: 2') {
+            Assert-True ($text.Output.Contains($part)) "Usage text missing: $part"
+        }
+    }
+
+    Test-Case 'Usage rejects incomplete timestamps, malformed counters, and impossible subsets' {
+        $path = Join-Path $testRoot 'strict.jsonl'
+        $fixture = ConvertFrom-Json -InputObject $fixtureLines[0]
+        $fixture.timestamp = '2026-02-01T12:34:56.123+08:00'
+        $valid = ConvertTo-Json -InputObject $fixture -Compress
+        $checks = @(
+            @{ field = 'timestamp'; value = '12:34' }, @{ field = 'timestamp'; value = '2026-02-01T12:34:56' },
+            @{ field = 'timestamp'; value = '2026-02-31T12:34:56Z' }, @{ field = 'status'; value = 'OK' },
+            @{ field = 'status'; value = ('o' + [char]0x00AD + 'k') },
+            @{ field = 'cached_input_tokens'; value = 1001 }, @{ field = 'reasoning_output_tokens'; value = 101 },
+            @{ field = 'cache_write_input_tokens'; value = -1 }, @{ field = 'input_tokens'; value = '1000' },
+            @{ field = 'duration_ms'; value = 0.5 }, @{ field = 'duration_ms'; value = $null },
+            @{ field = 'thread_total_output_tokens'; value = -1 }
+        )
+        $invalid = @(foreach ($check in $checks) {
+            $row = ConvertFrom-Json -InputObject $valid
+            $row | Add-Member -NotePropertyName $check.field -NotePropertyValue $check.value -Force
+            ConvertTo-Json -InputObject $row -Compress
+        })
+        [IO.File]::WriteAllLines($path, (@($valid) + $invalid), $utf8)
+        $result = Read-UsageResult (Invoke-UsageCase @{ UsageLogPath = $path; Period = 'all'; AsJson = $true })
+        Assert-Equal $result.calls 1 'valid strict rows'
+        Assert-Equal $result.skipped_lines $checks.Count 'skipped invalid strict rows'
+        Assert-Equal $result.cached_input_percent 75 'cache rate from valid rows only'
+        Assert-Equal $result.reasoning_output_percent 25 'reasoning share from valid rows only'
+    }
+
+    Test-Case 'Usage totals and grouped totals remain exact beyond Int64' {
+        $path = Join-Path $testRoot 'large-numbers.jsonl'
+        $row = ConvertFrom-Json -InputObject $fixtureLines[0]
+        $row.input_tokens = [long]::MaxValue
+        $row.output_tokens = [long]::MaxValue
+        $row.duration_ms = [long]::MaxValue
+        $row.cached_input_tokens = [long]::MaxValue
+        $row.reasoning_output_tokens = [long]::MaxValue
+        $line = ConvertTo-Json -InputObject $row -Compress
+        [IO.File]::WriteAllLines($path, @($line, $line), $utf8)
+        $result = Read-UsageResult (Invoke-UsageCase @{ UsageLogPath = $path; Period = 'all'; AsJson = $true })
+        $sum = [decimal]'18446744073709551614'
+        $total = [decimal]'36893488147419103228'
+        Assert-Equal $result.calls 2 'large-counter row count'
+        Assert-Equal $result.input_tokens $sum 'exact input sum'
+        Assert-Equal $result.output_tokens $sum 'exact output sum'
+        Assert-Equal $result.duration_ms $sum 'exact duration sum'
+        Assert-Equal $result.total_tokens $total 'exact combined sum'
+        Assert-Equal $result.by_model[0].total_tokens $total 'exact sum by model'
+        Assert-Equal $result.by_project[0].total_tokens $total 'exact sum by project'
+        Assert-Equal $result.cached_input_percent 100 'maximum valid cache rate'
+        Assert-Equal $result.reasoning_output_percent 100 'maximum valid reasoning share'
+    }
+
+    Test-Case 'Missing, empty, and unmatched usage ledgers return friendly zero results' {
+        $missing = Join-Path $testRoot 'missing.jsonl'
+        $empty = Join-Path $testRoot 'empty.jsonl'
+        [IO.File]::WriteAllText($empty, '', $utf8)
+        foreach ($path in $missing, $empty) {
+            $result = Read-UsageResult (Invoke-UsageCase @{ AsJson = $true; UsageLogPath = $path })
+            Assert-Equal $result.ledger_exists ($path -eq $empty) 'ledger presence'
+            Assert-Equal $result.calls 0 'empty call count'
+            Assert-Equal $result.total_tokens 0 'empty token count'
+            Assert-Equal $result.by_model.Count 0 'empty model list'
+            Assert-Equal $result.recent.Count 0 'empty recent list'
+            $text = Invoke-UsageCase @{ UsageLogPath = $path }
+            $message = if ($path -eq $missing) { 'Usage ledger not found.' } else { 'No matching Codex runs.' }
+            Assert-Equal $text.ExitCode 0 'empty text query exit code'
+            Assert-True ($text.Output.Contains($message)) 'Missing friendly text for empty result.'
+        }
+        $unmatched = Invoke-UsageCase @{ Model = 'no-such-model'; Period = 'all'; UsageLogPath = $queryPath }
+        Assert-Equal $unmatched.ExitCode 0 'unmatched query exit code'
+        Assert-True ($unmatched.Output.Contains('No matching Codex runs.')) 'Missing friendly text for unmatched result.'
+    }
+
+    Test-Case 'Usage validates period, integer limit, and path with clean errors' {
+        $invalid = @(@{ Period = 'year' }, @{ Last = -1 }, @{ Last = 'many' }, @{ Last = '1.5' }, @{ UsageLogPath = ' ' })
+        foreach ($parameters in $invalid) {
+            $run = Invoke-UsageCase $parameters
+            Assert-Equal $run.ExitCode 1 'invalid query exit code'
+            Assert-Equal $run.Output '' 'invalid query stdout'
+            Assert-True ($run.Errors.StartsWith('Codex usage:') -and $run.Errors.Contains('-' + @($parameters.Keys)[0])) 'Missing clean parameter error.'
+        }
+    }
+
     Test-Case 'Install and update only the skill files and ownership marker' {
         $target = Join-Path $testRoot 'target [custom]'
-        $installedSkill = Join-Path $target 'SKILL.md'
-        $installedBridge = Join-Path $target 'scripts\codex-bridge.ps1'
         $run = Invoke-InstallerCase @{ TargetDir = $target }
         Assert-Equal $run.ExitCode 0 "install exit code ($($run.Errors))"
         Assert-True ($run.Output.Contains('installed or updated')) 'Missing installation confirmation.'
-        Assert-Equal (@(Get-ChildItem -LiteralPath $target -Recurse -Force -File).Count) 3 'installed file count'
+        Assert-Equal (@(Get-ChildItem -LiteralPath $target -Recurse -Force -File).Count) 4 'installed file count'
         $marker = Join-Path $target $markerName
         Assert-True ([IO.File]::Exists($marker)) 'Missing ownership marker.'
-        Assert-SameFile $installedSkill $skill
-        Assert-SameFile $installedBridge $bridge
-        Assert-Equal (@(Get-ChildItem -LiteralPath $target -Recurse -Force -File).Count) 3 'updated file count'
-        [IO.File]::WriteAllText($installedSkill, 'older skill', $utf8)
-        [IO.File]::WriteAllText($installedBridge, 'older bridge', $utf8)
+        Assert-Equal (([IO.File]::ReadAllLines($marker)) -join '|') ($managedPaths -join '|') 'ownership manifest'
+        foreach ($relativePath in $managedPaths) {
+            $destination = Join-Path $target $relativePath
+            Assert-SameFile $destination (Join-Path (Split-Path -Parent $skill) $relativePath)
+            [IO.File]::WriteAllText($destination, 'older content', $utf8)
+        }
         $run = Invoke-InstallerCase @{ TargetDir = $target }
         Assert-Equal $run.ExitCode 0 "update exit code ($($run.Errors))"
-        Assert-SameFile $installedSkill $skill
-        Assert-SameFile $installedBridge $bridge
+        Assert-Equal (@(Get-ChildItem -LiteralPath $target -Recurse -Force -File).Count) 4 'updated file count'
+        foreach ($relativePath in $managedPaths) {
+            Assert-SameFile (Join-Path $target $relativePath) (Join-Path (Split-Path -Parent $skill) $relativePath)
+        }
     }
 
     Test-Case 'Uninstall removes installed files and preserves unrelated content' {
@@ -553,11 +1018,85 @@ internal static class MockCodex
         Assert-True ($run.Errors.Contains('ownership marker') -and [IO.File]::Exists($unrelated)) 'Repeated uninstall did not protect the remaining file.'
     }
 
+    Test-Case 'Legacy upgrade protects unmanaged usage until explicitly forced' {
+        $target = Join-Path $testRoot 'legacy upgrade conflict'
+        New-LegacyInstallation $target -WithUnmanagedUsage
+        $marker = Join-Path $target $markerName
+        $usageDestination = Join-Path $target 'scripts\codex-usage.ps1'
+        $run = Invoke-InstallerCase @{ TargetDir = $target }
+        Assert-Equal $run.ExitCode 1 'legacy upgrade with unmanaged usage exit code'
+        Assert-True ($run.Errors.Contains('codex-usage.ps1') -and $run.Errors.Contains('-Force')) 'Missing specific Force hint.'
+        Assert-Equal ([IO.File]::ReadAllText($marker)) 'gemini-harness-gpt' 'legacy marker after refused upgrade'
+        Assert-Equal ([IO.File]::ReadAllText($usageDestination)) 'user-owned usage' 'unmanaged usage remains intact'
+        Assert-Equal ([IO.File]::ReadAllText((Join-Path $target 'SKILL.md'))) 'legacy content' 'legacy files remain intact'
+        $run = Invoke-InstallerCase @{ TargetDir = $target; Force = $true }
+        Assert-Equal $run.ExitCode 0 "forced legacy upgrade exit code ($($run.Errors))"
+        Assert-Equal (([IO.File]::ReadAllLines($marker)) -join '|') ($managedPaths -join '|') 'upgraded ownership manifest'
+        Assert-SameFile $usageDestination $usageScript
+        $run = Invoke-InstallerCase @{ TargetDir = $target; Uninstall = $true }
+        Assert-Equal $run.ExitCode 0 'upgraded uninstall exit code'
+        Assert-True (![IO.Directory]::Exists($target)) 'Upgraded install still has files after uninstall.'
+    }
+
+    Test-Case 'Legacy marker upgrades without Force when usage destination is absent' {
+        $target = Join-Path $testRoot 'legacy upgrade no conflict'
+        New-LegacyInstallation $target
+        $run = Invoke-InstallerCase @{ TargetDir = $target }
+        Assert-Equal $run.ExitCode 0 "ordinary legacy upgrade exit code ($($run.Errors))"
+        Assert-Equal (([IO.File]::ReadAllLines((Join-Path $target $markerName))) -join '|') ($managedPaths -join '|') 'upgraded ownership manifest'
+        Assert-SameFile (Join-Path $target 'scripts\codex-usage.ps1') $usageScript
+    }
+
+    Test-Case 'Legacy uninstall deletes only its two managed files and preserves unmanaged usage' {
+        $target = Join-Path $testRoot 'legacy uninstall'
+        New-LegacyInstallation $target -WithUnmanagedUsage
+        $run = Invoke-InstallerCase @{ TargetDir = $target; Uninstall = $true }
+        Assert-Equal $run.ExitCode 0 "legacy uninstall exit code ($($run.Errors))"
+        Assert-Equal @(Get-ChildItem -LiteralPath $target -Recurse -Force -File).Count 1 'only the unowned file remains'
+        Assert-Equal ([IO.File]::ReadAllText((Join-Path $target 'scripts\codex-usage.ps1'))) 'user-owned usage' 'unmanaged usage remains intact'
+    }
+
+    Test-Case 'Installer rejects ownership entries outside its file allowlist' {
+        $target = Join-Path $testRoot 'invalid ownership list'
+        $external = Join-Path $testRoot 'outside-ownership.jsonl'
+        New-LegacyInstallation $target
+        [IO.File]::WriteAllText($external, 'preserve', $utf8)
+        $lookalike = 'scripts\codex-' + [char]0x00AD + 'usage.ps1'
+        $lookalikePath = Join-Path $target $lookalike
+        [IO.File]::WriteAllText($lookalikePath, 'also preserve', $utf8)
+        foreach ($entry in '..\outside-ownership.jsonl', $lookalike) {
+            [IO.File]::WriteAllLines((Join-Path $target $markerName), @('SKILL.md', $entry), $utf8)
+            $run = Invoke-InstallerCase @{ TargetDir = $target; Uninstall = $true }
+            Assert-Equal $run.ExitCode 1 'invalid ownership list exit code'
+            Assert-True ($run.Errors.Contains('Invalid Gemini Harness GPT ownership marker')) 'Missing invalid ownership error.'
+        }
+        Assert-Equal ([IO.File]::ReadAllText($external)) 'preserve' 'external file content'
+        Assert-Equal ([IO.File]::ReadAllText($lookalikePath)) 'also preserve' 'lookalike file content'
+        Assert-Equal ([IO.File]::ReadAllText((Join-Path $target 'SKILL.md'))) 'legacy content' 'preflight leaves owned files intact'
+    }
+
+    Test-Case 'Partial installation only claims files it successfully replaced' {
+        $target = Join-Path $testRoot 'partial install'
+        [void][IO.Directory]::CreateDirectory((Join-Path $target 'scripts'))
+        $blocked = Join-Path $target 'scripts\codex-bridge.ps1'
+        [IO.File]::WriteAllText($blocked, 'protected during failed install', $utf8)
+        $lock = [IO.File]::Open($blocked, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        try {
+            $run = Invoke-InstallerCase @{ TargetDir = $target; Force = $true }
+            Assert-Equal $run.ExitCode 1 'partial install exit code'
+        } finally { $lock.Dispose() }
+        Assert-SameFile (Join-Path $target 'SKILL.md') $skill
+        Assert-Equal (([IO.File]::ReadAllLines((Join-Path $target $markerName))) -join '|') 'SKILL.md' 'partial ownership manifest'
+        $run = Invoke-InstallerCase @{ TargetDir = $target; Uninstall = $true }
+        Assert-Equal $run.ExitCode 0 'partial uninstall exit code'
+        Assert-Equal ([IO.File]::ReadAllText($blocked)) 'protected during failed install' 'unclaimed file after uninstall'
+    }
+
     Test-Case 'Unmanaged installations require Force and unmanaged uninstall preserves files and directories' {
         $target = Join-Path $testRoot 'unmanaged target'
         $scripts = Join-Path $target 'scripts'
         [void][IO.Directory]::CreateDirectory($scripts)
-        foreach ($relativePath in 'SKILL.md', 'scripts\codex-bridge.ps1') {
+        foreach ($relativePath in $managedPaths) {
             $existing = Join-Path $target $relativePath
             [IO.File]::WriteAllText($existing, 'unmanaged content', $utf8)
             $run = Invoke-InstallerCase @{ TargetDir = $target }
@@ -577,34 +1116,43 @@ internal static class MockCodex
 
     Test-Case 'Force takes ownership without changing a hard-linked backing file' {
         $target = Join-Path $testRoot 'forced target'
-        [void][IO.Directory]::CreateDirectory($target)
-        $backing = Join-Path $testRoot 'hard link backing.txt'
-        $destination = Join-Path $target 'SKILL.md'
-        [IO.File]::WriteAllText($backing, 'preserve backing file', $utf8)
-        [void](New-Item -ItemType HardLink -Path $destination -Target $backing)
-        Assert-Equal ([IO.File]::ReadAllText($destination)) 'preserve backing file' 'hard-linked fixture'
+        [void][IO.Directory]::CreateDirectory((Join-Path $target 'scripts'))
+        $backings = @{}
+        foreach ($relativePath in $managedPaths) {
+            $backing = Join-Path $testRoot ('backing-' + [IO.Path]::GetFileName($relativePath))
+            $destination = Join-Path $target $relativePath
+            [IO.File]::WriteAllText($backing, 'preserve backing file', $utf8)
+            [void](New-Item -ItemType HardLink -Path $destination -Target $backing)
+            Assert-Equal ([IO.File]::ReadAllText($destination)) 'preserve backing file' 'hard-linked fixture'
+            $backings[$relativePath] = $backing
+        }
         $run = Invoke-InstallerCase @{ TargetDir = $target; Force = $true }
         Assert-Equal $run.ExitCode 0 "forced install exit code ($($run.Errors))"
-        Assert-SameFile $destination $skill
-        Assert-SameFile (Join-Path $target 'scripts\codex-bridge.ps1') $bridge
         Assert-True ([IO.File]::Exists((Join-Path $target $markerName))) 'Force did not create the ownership marker.'
-        Assert-Equal ([IO.File]::ReadAllText($backing)) 'preserve backing file' 'hard-linked backing file content'
+        foreach ($relativePath in $managedPaths) {
+            Assert-SameFile (Join-Path $target $relativePath) (Join-Path (Split-Path -Parent $skill) $relativePath)
+            Assert-Equal ([IO.File]::ReadAllText($backings[$relativePath])) 'preserve backing file' 'hard-linked backing file content'
+        }
         $run = Invoke-InstallerCase @{ TargetDir = $target; Uninstall = $true }
         Assert-Equal $run.ExitCode 0 "uninstall exit code after adoption ($($run.Errors))"
         Assert-True (![IO.Directory]::Exists($target)) 'Empty managed installation directory remained.'
     }
 
-    Test-Case 'Default installer target is relative to an isolated fake home' {
+    Test-Case 'Default install and uninstall leave the external usage ledger intact' {
         $fakeHome = Join-Path $testRoot 'default home'
-        [void][IO.Directory]::CreateDirectory($fakeHome)
+        $ledger = Join-Path $fakeHome '.gemini\codex-partner\usage.jsonl'
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($ledger))
+        [IO.File]::WriteAllText($ledger, '{"history":true}', $utf8)
         $target = Join-Path $fakeHome '.gemini\config\skills\codex-partner'
         $run = Invoke-InstallerCase @{} $fakeHome
         Assert-Equal $run.ExitCode 0 "default install exit code ($($run.Errors))"
         Assert-SameFile (Join-Path $target 'SKILL.md') $skill
         Assert-SameFile (Join-Path $target 'scripts\codex-bridge.ps1') $bridge
+        Assert-SameFile (Join-Path $target 'scripts\codex-usage.ps1') $usageScript
         $run = Invoke-InstallerCase @{ Uninstall = $true } $fakeHome
         Assert-Equal $run.ExitCode 0 "default uninstall exit code ($($run.Errors))"
         Assert-True (![IO.Directory]::Exists($target)) 'Default installation directory remained.'
+        Assert-Equal ([IO.File]::ReadAllText($ledger, $utf8)) '{"history":true}' 'external history after uninstall'
     }
 
     Test-Case 'Root path is rejected by the installer guard before any filesystem mutation' {
@@ -649,6 +1197,26 @@ internal static class MockCodex
             Assert-Equal $run.ExitCode 1 'junction target exit code'
             Assert-True ($run.Errors.Contains('reparse point')) "Missing junction target error: $($run.Errors)"
             Assert-True (![IO.Directory]::Exists((Join-Path $real 'skill'))) 'Installer traversed the junction.'
+        } finally { [IO.Directory]::Delete($link, $false) }
+    }
+
+    Test-Case 'Installer protects a reparse point at the usage script destination' {
+        $target = Join-Path $testRoot 'guarded usage installation'
+        $backing = Join-Path $testRoot 'guarded usage backing'
+        [void][IO.Directory]::CreateDirectory($backing)
+        $run = Invoke-InstallerCase @{ TargetDir = $target }
+        Assert-Equal $run.ExitCode 0 'initial install exit code'
+        $link = Join-Path $target 'scripts\codex-usage.ps1'
+        [IO.File]::Delete($link)
+        [void](New-Item -ItemType Junction -Path $link -Target $backing)
+        try {
+            foreach ($uninstall in $false, $true) {
+                $run = Invoke-InstallerCase @{ TargetDir = $target; Uninstall = $uninstall }
+                Assert-Equal $run.ExitCode 1 'reparse point operation exit code'
+                Assert-True ($run.Errors.Contains('reparse point')) 'Expected a reparse point rejection.'
+            }
+            Assert-SameFile (Join-Path $target 'SKILL.md') $skill
+            Assert-True ([IO.File]::Exists((Join-Path $target $markerName))) 'Ownership marker was removed.'
         } finally { [IO.Directory]::Delete($link, $false) }
     }
 

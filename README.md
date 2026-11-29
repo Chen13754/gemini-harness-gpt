@@ -17,26 +17,30 @@ Most multi-agent templates assume a single smart planner micromanaging weak, che
 
 ```mermaid
 flowchart TD
-    U["User (Single Chat Window)"] <--> G["Gemini in Antigravity\nIdeation · Communication · Routing"]
-    G -->|"4-Part Handoff Contract\n(via codex-bridge.ps1)"| S["Codex Tier: sol (xhigh)\nClear, high-volume engineering & tests"]
-    G -->|"4-Part Handoff Contract\n(via codex-bridge.ps1)"| A["Codex Tier: astra (xhigh)\nResearch · Data Analysis · Hard Bugs · Audits"]
-    S -.->|"Milestone Complete"| A
-    A -.->|"Spec Ready / Escalation Resolved"| S
+    U["User (Single Chat Window)"] <--> G["Gemini in Antigravity\nIdeation · Human-Facing Docs · Routing"]
+    G -->|"4-Part Handoff Contract\n(via codex-bridge.ps1)"| A["Codex Tier: astra (xhigh)\nCoding (Rich default) · Research · Hard Bugs · Audits"]
+    G -->|"4-Part Handoff Contract\n(via codex-bridge.ps1)"| S["Codex Tier: sol (xhigh)\nEnv Setup · Downloads · Git · Checks (+ Routine Code in Saver)"]
+    A -.->|"Milestone Complete -> Fresh Isolated Read-Only Session"| A2["Fresh Read-Only astra\nIndependent Audit"]
+    S -.->|"Milestone Complete / Escalation"| A
     S -->|"Compact Reply + THREAD_ID"| G
-    A -->|"Compact Findings + THREAD_ID"| G
+    A -->|"Compact Reply + THREAD_ID"| G
+    A2 -->|"Compact Findings"| G
 ```
 
 ### Key Features
 
 - **On-Demand Global Skill, Persistent Per Conversation**: Inactive by default (near-zero context overhead). Say *"Enable Codex partner"* / *"开启 Codex 协作"* in any project conversation, and it stays active for that entire chat until you turn it off.
-- **Upfront Default Reporting & Chat-Native Customization**: On first activation in a chat, Gemini briefly states the active default models and reasoning effort, and you can override or change defaults directly in conversation.
+- **Two Quota Modes (Rich vs. Saver) & Chat-Native Switching**:
+  - **Rich mode (default)**: `astra` handles coding, research, data analysis, complex debugging, and isolated audits for maximum first-pass quality, while `sol` handles clear, labor-intensive chores (environment setup, downloads, Git/GitHub ops, linting, privacy scans, and routine checks).
+  - **Saver mode (switch anytime in chat)**: Offloads routine, well-defined coding tasks to `sol` while reserving `astra` for hard coding, complex bugs, research/data analysis, and audits.
+- **Upfront Default Reporting & High-Stakes Design Red-Teaming**: On first activation in a chat, Gemini briefly states the active mode, models, and reasoning effort so you can override anytime. For major architecture changes or novel research plans, Gemini aligns on the ideal design with you first, then asks `astra` strictly for fatal flaws while filtering out overly defensive suggestions.
 - **Token-Lean Bridge (`codex-bridge.ps1`)**:
   - Automatically discovers `codex.exe` (including Microsoft Store / WindowsApps desktop installations across auto-updates) with no hardcoded paths.
   - Streams and parses `codex exec --json` internally so massive tool-call logs never bloat Gemini's context window — returning only `STATUS`, `THREAD_ID`, `MODEL`, `EFFORT`, `EXIT_CODE`, and the concise final reply (or a bounded error summary).
   - Solves Windows PowerShell 5.1 non-TTY stdin blocking and UTF-8 / CJK encoding pitfalls cleanly.
   - Supports explicit `THREAD_ID` resumption, mid-thread model/effort switching, optional `-TimeoutSeconds` with process-tree cleanup, and safe concurrent invocations.
   - **Silent Local Token Ledger & On-Demand Query (`codex-usage.ps1`)**: Appends one compact JSONL record per Codex run (model, effort, duration, input/cached/output/reasoning tokens) to `$HOME\.gemini\codex-partner\usage.jsonl` without polluting Gemini's context. Whenever you're curious, ask Gemini *"How many Codex tokens did we use today?"* or run `codex-usage.ps1` directly.
-- **Milestone Builder–Verifier Split**: Routine implementation runs on `sol`; when a module or milestone finishes, Gemini spins up a fresh read-only `astra` session (isolated context, no confirmation bias) to audit for bugs, edge cases, and security issues.
+- **Isolated Milestone Audits**: When a module or milestone finishes (whether built by `astra` or `sol`), Gemini spins up a **fresh read-only `astra` session** (isolated context, avoiding self-confirmation bias) to audit for bugs, edge cases, and security issues.
 - **Safe Multi-Lane Parallelism**: Run read-only analysis, audits, and implementation in parallel — or isolate concurrent writers using Codex's native `--worktree` flag.
 
 ---
@@ -78,14 +82,14 @@ Gemini will load `codex-partner`, briefly announce the active default models & r
 
 Out of the box, the two semantic tiers map to:
 
-| Tier (`-Tier`) | Default Model | Default Effort | Default Role |
-| :--- | :--- | :--- | :--- |
-| `sol` | `gpt-6.2-sol` | `xhigh` | Clear, well-defined, high-volume engineering & tests |
-| `astra` | `gpt-6.2-astra` | `xhigh` | Research validation, data analysis, hard bugs, milestone audits |
+| Tier (`-Tier`) | Default Model | Default Effort | Rich Mode (Default) | Saver Mode (Quota-Tight) |
+| :--- | :--- | :--- | :--- | :--- |
+| `astra` | `gpt-6.2-astra` | `xhigh` | All coding/dev, research, data analysis, hard bugs, isolated audits | Hard coding, complex bugs, research/data analysis, isolated audits |
+| `sol` | `gpt-6.2-sol` | `xhigh` | Chores: env setup, downloads, Git/GitHub ops, lint, privacy/routine checks | All chores **plus** standard, well-defined coding tasks |
 
-You can customize models in **three ways**:
+You can customize modes and models in **three ways**:
 
-1. **In chat (easiest)**: Just tell Gemini *"Use `o3` with `high` for this session"* or *"Change my default `sol` and `astra` models to ..."*.
+1. **In chat (easiest)**: Just tell Gemini *"Switch to Saver mode"*, *"Use `o3` with `high` for this session"*, or *"Change my default `sol` and `astra` models to ..."*.
 2. **Via environment variables** (applies globally without editing scripts):
    - `CODEX_PARTNER_SOL_MODEL` (overrides `-Tier sol` model)
    - `CODEX_PARTNER_ASTRA_MODEL` (overrides `-Tier astra` model)

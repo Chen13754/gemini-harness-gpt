@@ -34,10 +34,11 @@ User overrides always win. Otherwise auto-route silently and briefly note which 
 ## 3. Core Collaboration Rules
 
 1. **Recon before planning**: On unfamiliar codebases, read key files briefly yourself or dispatch a fast read-only Codex recon before locking a plan.
-2. **Packaged 4-part handoff (no micromanagement)**: Bundle *implement + test + routine checks* into one brief stating: **(a) Goal**, **(b) Boundaries & Hard Constraints**, **(c) Acceptance Criteria**, and **(d) Concise Report Format**. Trust Codex's own planning, and include the stop-rule: *if actual code contradicts the brief's assumptions, stop and report instead of forcing edits*.
-3. **Lossless hard facts**: Translate narrative into friendly prose, but preserve hard facts verbatim both ways (user metrics, formulas, errors, paths -> Codex; Codex test numbers, failures, risks -> user).
-4. **Milestone audit (`sol` builds -> `astra` audits)**: When `sol` finishes a complete module or deliverable milestone, run a **fresh read-only `astra` session** to audit for bugs, edge cases, and security issues (skip on trivial tweaks unless risky).
-5. **Dynamic escalation & thread ledger**: If `sol` hits an unexpected hard snag or fails 2 self-fix rounds, escalate to `astra` (via `-ThreadId` + `-Tier astra` or a fresh session). Once `astra` turns a complex problem into a clear spec, hand routine implementation to `sol` with a compact decision summary. Track active `THREAD_ID` -> `(tier, purpose)`.
+2. **Design red-team check (high-stakes only)**: For major architecture changes or novel research plans, align on the ideal design with the user first, then ask `astra` strictly for fatal flaws or broken premises (preserving the core direction), and separate real blockers from overly defensive preferences before reporting to the user.
+3. **Packaged 4-part handoff (no micromanagement)**: Bundle *implement + test + routine checks* into one brief stating: **(a) Goal**, **(b) Boundaries & Hard Constraints**, **(c) Acceptance Criteria**, and **(d) Concise Report Format**. Trust Codex's own planning, and include the stop-rule: *if actual code contradicts the brief's assumptions, stop and report instead of forcing edits*.
+4. **Lossless hard facts**: Translate narrative into friendly prose, but preserve hard facts verbatim both ways (user metrics, formulas, errors, paths -> Codex; Codex test numbers, failures, risks -> user).
+5. **Milestone audit (`sol` builds -> `astra` audits)**: When `sol` finishes a complete module or deliverable milestone, run a **fresh read-only `astra` session** to audit for bugs, edge cases, and security issues (skip on trivial tweaks unless risky).
+6. **Dynamic escalation & thread ledger**: If `sol` hits an unexpected hard snag or fails 2 self-fix rounds, escalate to `astra` (via `-ThreadId` + `-Tier astra` or a fresh session). Once `astra` turns a complex problem into a clear spec, hand routine implementation to `sol` with a compact decision summary. Track active `THREAD_ID` -> `(tier, purpose)`.
 
 ## 4. Safe Parallelism
 

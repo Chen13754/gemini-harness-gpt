@@ -26,18 +26,22 @@ $effortLevels = 'low', 'medium', 'high', 'xhigh'
 function Resolve-CodexExe([string] $path, [string] $option) {
     try {
         $file = Get-Item -LiteralPath $path -Force -ErrorAction Stop
-        if ($file -isnot [IO.FileInfo] -or $file.Extension -ne '.exe') { throw 'Expected an .exe file.' }
+        if ($file -isnot [IO.FileInfo] -or $file.Extension -notin '.exe', '.cmd', '.bat') {
+            throw 'Expected an .exe, .cmd, or .bat file.'
+        }
         $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
         [IO.File]::Open($file.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share).Dispose()
     } catch {
-        throw "$option must point to an accessible .exe file. $($_.Exception.Message)"
+        throw "$option must point to an accessible .exe, .cmd, or .bat file. $($_.Exception.Message)"
     }
     $file.FullName
 }
 
 function Find-CodexExe {
+    $shim = $null
     foreach ($command in (Get-Command codex -CommandType Application -All -ErrorAction SilentlyContinue)) {
         if ($command.Path -like '*.exe') { return $command.Path }
+        if (!$shim -and [IO.Path]::GetExtension($command.Path) -in '.cmd', '.bat') { $shim = $command.Path }
     }
     try {
         $packages = Get-AppxPackage -Name OpenAI.Codex -ErrorAction Stop |
@@ -62,13 +66,16 @@ function Find-CodexExe {
         $path = Join-Path $folder.FullName 'app\resources\codex.exe'
         if ([IO.File]::Exists($path)) { return $path }
     }
-    throw 'codex.exe was not found. Set -CodexPath or CODEX_EXE_PATH to an accessible executable.'
+    if ($shim) { return $shim }
+    throw 'Codex was not found. Set -CodexPath or CODEX_EXE_PATH to an accessible .exe, .cmd, or .bat file.'
 }
 
-function ConvertTo-NativeArgument([string] $value) {
-    # ProcessStartInfo on .NET Framework takes a single Windows command line.
-    # Double backslashes before a literal quote and before the closing quote.
-    '"' + (($value -replace '(\\*)"', '$1$1\"') -replace '(\\+)\z', '$1$1') + '"'
+function ConvertTo-NativeArgument([string] $value, [switch] $ForBatch) {
+    # Double backslashes before quotes for the final native argv parser.
+    # For cmd's two parses (launch and %* forwarding), adjacent quotes encode
+    # a literal CRT quote without exposing any data outside the quoted word.
+    $replacement = if ($ForBatch) { '$1$1""' } else { '$1$1\"' }
+    '"' + (($value -replace '(\\*)"', $replacement) -replace '(\\+)\z', '$1$1') + '"'
 }
 
 $noise = 'Under-development features enabled:\s*local_thread_store_compression\b|WARNING:\s*proceeding, even though we could not create PATH aliases'
@@ -199,6 +206,8 @@ namespace GeminiHarnessGpt
 }
 
 function Stop-CodexProcess([Diagnostics.Process] $process) {
+    # A shim can exit while its descendant still has a redirected pipe open.
+    if ($process.HasExited) { Stop-CodexDescendants $process; return }
     $killer = [Diagnostics.Process]::new()
     $killerOutput = $killerErrors = $null
     $treeStopped = $false
@@ -253,12 +262,12 @@ function Assert-UsagePath([string] $path) {
     }
 }
 
-function Read-UsageCounters($source, [string] $prefix, [switch] $AllowMissing) {
+function Read-UsageCounters($source, [string] $prefix) {
     $counts = @{}
     foreach ($field in $usageFields) {
         $name = $prefix + $field
         $value = $source.$name
-        if ($null -eq $value -and $AllowMissing -and $field -notin 'input_tokens', 'output_tokens') { $value = 0 }
+        if ($null -eq $value -and $field -notin 'input_tokens', 'output_tokens') { $value = 0 }
         if (($value -isnot [int] -and $value -isnot [long]) -or $value -lt 0) { return }
         $counts[$field] = [long]$value
     }
@@ -310,17 +319,19 @@ function Add-UsageRecord([string] $path, $record, $current) {
                 $previous = Find-UsageBaseline $file $record.thread_id
             }
             $record.usage_basis = if ($record.mode -eq 'resume' -and !$previous) { 'thread_cumulative' } else { 'delta' }
-            $canSubtract = $null -ne $previous
-            if ($canSubtract) {
-                foreach ($field in $usageFields) {
-                    if ($current[$field] -lt $previous[$field]) { $canSubtract = $false; break }
-                }
-            }
+            $canSubtract = $null -ne $previous -and $current.input_tokens -ge $previous.input_tokens -and
+                $current.output_tokens -ge $previous.output_tokens
             foreach ($field in $usageFields) {
-                $record["thread_total_$field"] = $current[$field]
-                $record[$field] = if ($canSubtract) { $current[$field] - $previous[$field] } else { $current[$field] }
+                $total = $current[$field]
+                if ($canSubtract) {
+                    # An omitted or lower optional counter must not erase its last observed total.
+                    $total = [Math]::Max($total, $previous[$field])
+                    $record[$field] = $total - $previous[$field]
+                } else { $record[$field] = $total }
+                $record["thread_total_$field"] = $total
             }
             $record.cached_input_tokens = [Math]::Min($record.cached_input_tokens, $record.input_tokens)
+            $record.cache_write_input_tokens = [Math]::Min($record.cache_write_input_tokens, $record.input_tokens)
             $record.reasoning_output_tokens = [Math]::Min($record.reasoning_output_tokens, $record.output_tokens)
             $bytes = $utf8.GetBytes((ConvertTo-Json -InputObject $record -Compress) + $newline)
             if ($file.Length -gt 0) {
@@ -342,9 +353,11 @@ $resultEffort = 'default'
 $reply = ''
 $failure = ''
 $outputFile = $null
+$shimJunction = $null
 $child = $null
 $childStarted = $false
 $stdin = $stdout = $stderr = $null
+$stdoutTask = $stderrTask = $null
 $processTimer = $null
 $usagePath = $null
 $hasUsage = $false
@@ -453,8 +466,33 @@ try {
 
     $child = [Diagnostics.Process]::new()
     $start = $child.StartInfo
-    $start.FileName = $exe
-    $start.Arguments = ($cliArgs | ForEach-Object { ConvertTo-NativeArgument $_ }) -join ' '
+    $isBatch = [IO.Path]::GetExtension($exe) -in '.cmd', '.bat'
+    $arguments = ($cliArgs | ForEach-Object { ConvertTo-NativeArgument $_ -ForBatch:$isBatch }) -join ' '
+    if ($isBatch) {
+        $shimDir = [IO.Path]::GetDirectoryName($exe)
+        # npm's unquoted "SET dp0=%~dp0" reparses its own directory inside
+        # the shim. Give that template a safe path to the same installation.
+        if ($shimDir -match '[&^()]' -and (Select-String -LiteralPath $exe -Pattern '^\s*@?SET\s+dp0=%~dp0\s*$' -Quiet)) {
+            $aliasDir = [IO.Path]::GetDirectoryName($outputFile)
+            if ($aliasDir -match '[&^()]') {
+                throw 'This npm shim expands its install path without quotes. Use a TMP directory without &, ^ or parentheses, or select codex.exe.'
+            }
+            $link = New-Item -ItemType Junction -Path ($outputFile + '.shim') -Target ([WildcardPattern]::Escape($shimDir))
+            $shimJunction = $link.FullName
+            $exe = [IO.Path]::Combine($shimJunction, [IO.Path]::GetFileName($exe))
+        }
+        $commandLine = '"' + $exe + '" ' + $arguments
+        if ($commandLine.Length -gt 8191) { throw 'Codex batch command exceeds the cmd.exe length limit.' }
+        # One child-local expansion keeps literal %VAR% from being expanded.
+        # /s removes the outer quotes and /v:off leaves literal ! intact.
+        $start.EnvironmentVariables['CODEX_BRIDGE_BATCH_COMMAND'] = $commandLine
+        $start.EnvironmentVariables['NoDefaultCurrentDirectoryInExePath'] = '1'
+        $start.FileName = Join-Path ([Environment]::SystemDirectory) 'cmd.exe'
+        $start.Arguments = '/d /v:off /s /c "%CODEX_BRIDGE_BATCH_COMMAND%"'
+    } else {
+        $start.FileName = $exe
+        $start.Arguments = $arguments
+    }
     $start.WorkingDirectory = $directory.FullName
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
@@ -563,7 +601,7 @@ try {
                 'turn.completed' {
                     try {
                         if ($usagePath -and $event.usage) {
-                            $counts = Read-UsageCounters $event.usage '' -AllowMissing
+                            $counts = Read-UsageCounters $event.usage ''
                             if ($counts) {
                                 $usage = $counts
                                 $hasUsage = $true
@@ -597,7 +635,7 @@ try {
 } finally {
     $canRemoveOutput = $true
     try {
-        if ($childStarted -and !$child.HasExited) {
+        if ($childStarted -and (!$child.HasExited -or $stdoutTask -or $stderrTask)) {
             Stop-CodexProcess $child
         }
     } catch {
@@ -610,6 +648,13 @@ try {
         try { $resource.Dispose() } catch {
             if ($exitCode -eq 0) { $exitCode = 1 }
             $failure = Get-BriefError @($failure, $_.Exception.Message)
+        }
+    }
+    if ($shimJunction) {
+        # Removing the junction itself must never recurse into the installation.
+        try { [IO.Directory]::Delete($shimJunction, $false) } catch {
+            if ($exitCode -eq 0) { $exitCode = 1 }
+            $failure = Get-BriefError @('Could not remove the temporary npm directory junction.', $failure, $_.Exception.Message)
         }
     }
     if ($outputFile -and $canRemoveOutput) {

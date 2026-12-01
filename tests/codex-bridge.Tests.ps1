@@ -23,6 +23,13 @@ $managedPaths = 'SKILL.md', 'scripts\codex-bridge.ps1', 'scripts\codex-usage.ps1
 $runner = Join-Path $testRoot 'invoke-test.ps1'
 $mockSource = Join-Path $testRoot 'mock.cs'
 $mockExe = Join-Path $testRoot 'codex.exe'
+$shimDir = Join-Path $testRoot 'npm & [bin] (%BRIDGE_TEST_LITERAL%)!^'
+$cmdShim = Join-Path $shimDir 'codex.cmd'
+$batDir = Join-Path $testRoot 'bat only'
+$batShim = Join-Path $batDir 'codex.bat'
+$asyncShim = Join-Path $shimDir 'async.cmd'
+$npmShim = Join-Path $shimDir 'npm-codex.cmd'
+$shimWorkDir = Join-Path $testRoot 'project & [dir] ^(%BRIDGE_TEST_LITERAL%)!'
 $children = [Collections.Generic.List[Diagnostics.Process]]::new()
 $mockReports = [Collections.Generic.List[string]]::new()
 $passed = 0
@@ -94,6 +101,7 @@ function Start-ScriptCase {
     $start.EnvironmentVariables['BRIDGE_TEST_INVOCATION'] = $invocationFile
     $start.EnvironmentVariables['BRIDGE_TEST_REPORT'] = $reportFile
     $start.EnvironmentVariables['BRIDGE_TEST_MODE'] = 'echo'
+    $start.EnvironmentVariables['BRIDGE_TEST_MOCK_EXE'] = $mockExe
     $start.EnvironmentVariables['TEMP'] = $bridgeTemp
     $start.EnvironmentVariables['TMP'] = $bridgeTemp
     foreach ($name in 'CODEX_PARTNER_SOL_MODEL', 'CODEX_PARTNER_ASTRA_MODEL', 'CODEX_PARTNER_DEFAULT_EFFORT') {
@@ -200,9 +208,24 @@ try {
     [void][IO.Directory]::CreateDirectory($bridgeTemp)
     [void][IO.Directory]::CreateDirectory($workingDir)
     [void][IO.Directory]::CreateDirectory($isolatedHome)
+    [void][IO.Directory]::CreateDirectory($shimDir)
+    [void][IO.Directory]::CreateDirectory($batDir)
+    [void][IO.Directory]::CreateDirectory($shimWorkDir)
+    foreach ($shim in $cmdShim, $batShim) {
+        [IO.File]::WriteAllLines($shim, @('@echo off', 'set "BRIDGE_TEST_USED_SHIM=%~x0"', '"%~dp0..\codex.exe" %*'), $utf8)
+    }
+    [IO.File]::WriteAllLines($asyncShim, @('@echo off', 'start "" /b "%~dp0..\codex.exe" %*'), $utf8)
+    [IO.File]::WriteAllLines($npmShim, @('@echo off', 'SET dp0=%~dp0',
+        'if not exist "%dp0%codex.cmd" exit /b 91', '"%BRIDGE_TEST_MOCK_EXE%" %*'), $utf8)
     [IO.File]::WriteAllText($runner, @'
 $ErrorActionPreference = 'Stop'
 $call = Import-Clixml -LiteralPath $env:BRIDGE_TEST_INVOCATION
+function Get-AppxPackage {
+    param($Name)
+    if ($Name -eq 'OpenAI.Codex' -and $env:BRIDGE_TEST_APPX_LOCATION) {
+        [pscustomobject]@{ Version = '1.0'; InstallLocation = $env:BRIDGE_TEST_APPX_LOCATION }
+    }
+}
 if ($call.HomeDirectory) { Set-Variable -Name HOME -Value $call.HomeDirectory -Force }
 $parameters = $call.Parameters
 if ($call.Pipeline) { $call.Pipeline | & $call.Script @parameters }
@@ -213,6 +236,7 @@ exit $LASTEXITCODE
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
@@ -221,6 +245,11 @@ internal static class MockCodex
 {
     private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
     private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
+
+    // Parent PID is the sixth pointer-sized field of PROCESS_BASIC_INFORMATION.
+    [DllImport("ntdll.dll")]
+    private static extern int NtQueryInformationProcess(IntPtr handle, int infoClass,
+        [Out] IntPtr[] info, int size, out int returned);
 
     private static void Emit(object value)
     {
@@ -269,8 +298,13 @@ internal static class MockCodex
         }
         string mode = Environment.GetEnvironmentVariable("BRIDGE_TEST_MODE");
         int? childPid = null;
+        int? parentPid = null;
         if (mode == "timeout")
         {
+            var info = new IntPtr[6];
+            int returned;
+            if (NtQueryInformationProcess(new IntPtr(-1), 0, info, info.Length * IntPtr.Size, out returned) == 0)
+                parentPid = info[5].ToInt32();
             using (var child = Process.Start(new ProcessStartInfo
             {
                 FileName = typeof(MockCodex).Assembly.Location,
@@ -287,8 +321,12 @@ internal static class MockCodex
                 arguments = args,
                 outputFile = output,
                 workingDirectory = Directory.GetCurrentDirectory(),
+                executable = typeof(MockCodex).Assembly.Location,
+                noDefaultCwd = Environment.GetEnvironmentVariable("NoDefaultCurrentDirectoryInExePath"),
+                shim = Environment.GetEnvironmentVariable("BRIDGE_TEST_USED_SHIM"),
                 stdin = Convert.ToBase64String(bytes),
                 pid = Process.GetCurrentProcess().Id,
+                parentPid = parentPid,
                 childPid = childPid
             }), Utf8);
         string prompt = Utf8.GetString(bytes);
@@ -301,6 +339,11 @@ internal static class MockCodex
             Usage(3000000000L, 15519, 4, 20, 8);
         }
         if (mode == "usage-100") Usage(100, 60, 10, 20, 8);
+        if (mode == "usage-130-missing-cache")
+            Emit(new { type = "turn.completed", usage = new {
+                input_tokens = 130, cache_write_input_tokens = 55, output_tokens = 25, reasoning_output_tokens = 2
+            }});
+        if (mode == "usage-recovered") Usage(150, 65, 56, 29, 10);
         if (mode == "usage-130") Usage(130, 80, 13, 25, 10);
         if (mode == "usage-150") Usage(150, 90, 13, 29, 13);
         if (mode == "usage-clamp") Usage(130, 100, 13, 25, 20);
@@ -493,6 +536,9 @@ internal static class MockCodex
         Assert-InvalidBridge @{ CodexPath = '' } '-CodexPath' $environment
         Assert-InvalidBridge @{} 'CODEX_EXE_PATH' @{ CODEX_EXE_PATH = $missing; PATH = $testRoot }
         Assert-InvalidBridge @{} 'CODEX_EXE_PATH' @{ CODEX_EXE_PATH = $mockSource; PATH = $testRoot }
+        $missingCmd = Join-Path $testRoot 'missing.cmd'
+        Assert-InvalidBridge @{ CodexPath = $missingCmd } '-CodexPath' $environment
+        Assert-InvalidBridge @{} 'CODEX_EXE_PATH' @{ CODEX_EXE_PATH = $missingCmd; PATH = $testRoot }
         $lockedExe = Join-Path $testRoot 'locked.exe'
         $lock = [IO.File]::Open($lockedExe, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
         try {
@@ -506,6 +552,102 @@ internal static class MockCodex
     $chinese = [string][char]0x4E2D + [char]0x6587
     $lines = @(($chinese + ' "double quotes"'), "second line 'single quotes' \")
     $text = $lines -join [Environment]::NewLine
+    $shimEnvironment = @{
+        CODEX_EXE_PATH = $null; PATH = $shimDir; ProgramW6432 = $testRoot
+        BRIDGE_TEST_LITERAL = 'expanded'; BRIDGE_TEST_APPX_LOCATION = $null
+    }
+    Test-Case 'Explicit cmd preserves metacharacters, working directory and UTF-8 stdin and JSONL' {
+        $model = 'test\"quoted&|^%BRIDGE_TEST_LITERAL%!()<>"tail\'
+        $prompt = $text + ' & | ^ %BRIDGE_TEST_LITERAL% ! ( ) < >'
+        $environment = $shimEnvironment.Clone()
+        $environment.CODEX_EXE_PATH = $mockExe
+        $environment.TEMP = $shimWorkDir
+        $environment.TMP = $shimWorkDir
+        $environment.BRIDGE_TEST_MODE = 'fallback'
+        $run = Invoke-BridgeCase @{ CodexPath = $cmdShim; WorkDir = $shimWorkDir; Model = $model; Prompt = $prompt } $environment
+        Assert-Equal (Read-BridgeResult $run).reply $prompt 'UTF-8 reply from JSONL'
+        Assert-Equal $run.Report.shim '.cmd' 'explicit shim'
+        Assert-Equal $run.Report.stdin ([Convert]::ToBase64String($utf8.GetBytes($prompt))) 'BOM-free prompt bytes'
+        Assert-Equal $run.Report.workingDirectory $shimWorkDir 'shim working directory'
+        Assert-Equal ([IO.Path]::GetDirectoryName($run.Report.outputFile)) $shimWorkDir 'shim temporary directory'
+        $expected = 'exec', '--skip-git-repo-check', '--json', '-o', $run.Report.outputFile, '-C', $shimWorkDir, '-s', 'read-only', '-m', $model, '-'
+        Assert-Equal ($run.Report.arguments -join [char]0) ($expected -join [char]0) 'exact arguments, prompt only on stdin'
+        Assert-Equal ([IO.Directory]::GetFileSystemEntries($shimWorkDir).Length) 0 'leftover shim work files'
+    }
+
+    Test-Case 'PATH finds cmd and bat shims and an explicit environment override accepts bat' {
+        $environment = $shimEnvironment.Clone()
+        foreach ($shim in $cmdShim, $batShim) {
+            $environment.PATH = [IO.Path]::GetDirectoryName($shim)
+            $run = Invoke-BridgeCase @{ Prompt = $text; WorkDir = $shimWorkDir } $environment
+            Assert-Equal (Read-BridgeResult $run).reply $text 'PATH shim reply file'
+            Assert-Equal $run.Report.shim ([IO.Path]::GetExtension($shim)) 'PATH shim type'
+        }
+        $environment.PATH = $testRoot
+        $environment.CODEX_EXE_PATH = $batShim
+        $thread = 'session^&|<>()%BRIDGE_TEST_LITERAL%!'
+        $run = Invoke-BridgeCase @{ ThreadId = $thread } $environment
+        [void](Read-BridgeResult $run)
+        Assert-Equal $run.Report.shim '.bat' 'configured bat shim'
+        Assert-Equal $run.Report.arguments[-2] $thread 'literal resume thread ID'
+    }
+
+    Test-Case 'PATH, AppX and WindowsApps executables take priority over PATH shims' {
+        $environment = $shimEnvironment.Clone()
+        $environment.PATH = "$shimDir;$testRoot"
+        $run = Invoke-BridgeCase @{} $environment
+        [void](Read-BridgeResult $run)
+        Assert-True ($run.Report -and !$run.Report.shim) 'PATH shim overrode the PATH executable.'
+        $environment.PATH = $shimDir
+        foreach ($source in 'AppX', 'WindowsApps') {
+            if ($source -eq 'AppX') {
+                $folder = Join-Path $testRoot 'appx fixture'
+                $environment.BRIDGE_TEST_APPX_LOCATION = $folder
+            } else {
+                $folder = Join-Path $testRoot 'WindowsApps\OpenAI.Codex_1.0_mock'
+                $environment.BRIDGE_TEST_APPX_LOCATION = $null
+            }
+            $resources = [IO.Directory]::CreateDirectory((Join-Path $folder 'app\resources'))
+            [IO.File]::Copy($mockExe, (Join-Path $resources.FullName 'codex.exe'))
+            $run = Invoke-BridgeCase @{} $environment
+            [void](Read-BridgeResult $run)
+            Assert-True ($run.Report -and !$run.Report.shim) "PATH shim overrode the $source executable."
+        }
+    }
+
+    Test-Case 'Batch launch resolves a bare program on PATH with a same-name mock in the working directory' {
+        $project = [IO.Directory]::CreateDirectory((Join-Path $testRoot 'lookup project'))
+        $pathNode = Join-Path $testRoot 'node.exe'
+        [IO.File]::Copy($mockExe, $pathNode)
+        [IO.File]::Copy($mockExe, (Join-Path $project.FullName 'node.exe'))
+        $environment = @{ PATH = $testRoot; PATHEXT = '.EXE;.CMD;.BAT'; NoDefaultCurrentDirectoryInExePath = $null }
+        foreach ($extension in 'cmd', 'bat') {
+            $shim = Join-Path $testRoot "lookup.$extension"
+            [IO.File]::WriteAllLines($shim, @('@echo off', '"node" %*'), $utf8)
+            $run = Invoke-BridgeCase @{ CodexPath = $shim; WorkDir = $project.FullName } $environment
+            [void](Read-BridgeResult $run)
+            Assert-Equal $run.Report.noDefaultCwd '1' "$extension child search setting"
+            Assert-Equal $run.Report.workingDirectory $project.FullName "$extension current directory"
+            Assert-Equal $run.Report.executable $pathNode "$extension selected PATH executable"
+        }
+    }
+
+    Test-Case 'Cmd forwards nonzero exit codes and bounded stdout and stderr diagnostics' {
+        $run = Invoke-BridgeCase @{ CodexPath = $cmdShim } @{ BRIDGE_TEST_MODE = 'error' }
+        $json = Read-BridgeResult $run 23
+        Assert-True ($json.error.Contains('event detail') -and $json.error.Contains('stderr detail') -and $json.error.Length -lt 512) 'Invalid batch diagnostics.'
+        Assert-True (![IO.File]::Exists($run.Report.outputFile)) 'Batch failure retained the reply file.'
+    }
+
+    Test-Case 'An unquoted npm dp0 assignment gets a safe installation path and releases its junction' {
+        $run = Invoke-BridgeCase @{ CodexPath = $npmShim; Prompt = $text; WorkDir = $shimWorkDir }
+        Assert-Equal (Read-BridgeResult $run).reply $text 'npm shim reply'
+        Assert-Equal $run.Report.workingDirectory $shimWorkDir 'npm shim working directory'
+        Assert-Equal ([IO.Directory]::GetFileSystemEntries($bridgeTemp).Length) 0 'npm temporary files and junctions'
+        Assert-True ([IO.File]::Exists($cmdShim)) 'Removing the junction affected the installation.'
+        Assert-InvalidBridge @{ CodexPath = $npmShim } 'TMP directory' @{ TMP = $shimWorkDir; TEMP = $shimWorkDir }
+        Assert-Equal ([IO.Directory]::GetFileSystemEntries($shimWorkDir).Length) 0 'unsafe TMP leftovers'
+    }
     Test-Case 'UTF-8 pipeline input and reply file priority' {
         $run = Invoke-BridgeCase -Pipeline $lines
         $json = Read-BridgeResult $run
@@ -576,15 +718,21 @@ internal static class MockCodex
         }
     }
 
-    Test-Case 'Timeout kills the mock process tree and removes its output file' {
-        $run = Invoke-BridgeCase @{ TimeoutSeconds = 3 } @{ BRIDGE_TEST_MODE = 'timeout' }
-        $json = Read-BridgeResult $run 1
-        Assert-True ($json.error.Contains('timed out after 3 second')) "Unexpected timeout error: $($json.error)"
-        Assert-True ($null -ne $run.Report -and $run.Report.childPid -gt 0) 'Mock did not spawn its child before timeout.'
-        Assert-True (!(Get-Process -Id $run.Report.pid -ErrorAction SilentlyContinue)) 'Mock process survived the timeout.'
-        Assert-True (!(Get-Process -Id $run.Report.childPid -ErrorAction SilentlyContinue)) 'Mock descendant survived the timeout.'
-        Assert-True (![IO.File]::Exists($run.Report.outputFile)) 'Timed-out reply file was not removed.'
-        Assert-Equal (@(Get-ChildItem -LiteralPath $bridgeTemp -Force).Count) 0 'temporary file count'
+    foreach ($launcher in $mockExe, $cmdShim, $npmShim, $asyncShim) {
+        Test-Case ("Timeout kills the process tree and removes its output file - " + [IO.Path]::GetFileName($launcher)) {
+            $run = Invoke-BridgeCase @{ CodexPath = $launcher; TimeoutSeconds = 3 } @{ BRIDGE_TEST_MODE = 'timeout' }
+            $json = Read-BridgeResult $run 1
+            Assert-True ($json.error.Contains('timed out after 3 second')) "Unexpected timeout error: $($json.error)"
+            Assert-True ($null -ne $run.Report -and $run.Report.childPid -gt 0) 'Mock did not spawn its child before timeout.'
+            if ($launcher -ne $mockExe) {
+                Assert-True ($run.Report.parentPid -gt 0) 'Missing cmd PID.'
+                Assert-True (!(Get-Process -Id $run.Report.parentPid -ErrorAction SilentlyContinue)) 'Cmd survived the timeout.'
+            }
+            Assert-True (!(Get-Process -Id $run.Report.pid -ErrorAction SilentlyContinue)) 'Mock process survived the timeout.'
+            Assert-True (!(Get-Process -Id $run.Report.childPid -ErrorAction SilentlyContinue)) 'Mock descendant survived the timeout.'
+            Assert-True (![IO.File]::Exists($run.Report.outputFile)) 'Timed-out reply file was not removed.'
+            Assert-Equal (@(Get-ChildItem -LiteralPath $bridgeTemp -Force).Count) 0 'temporary file count'
+        }
     }
     Test-Case 'Single-turn ledger has the expected fields and preserves JSON stdout' {
         $path = Join-Path $testRoot 'ledger\single.jsonl'
@@ -666,9 +814,33 @@ internal static class MockCodex
         Assert-Equal $local.input_tokens 50 'today input across both resumes'
     }
 
+    Test-Case 'A missing or regressed optional counter preserves the main delta and the next baseline' {
+        $path = Join-Path $testRoot 'partial-counters.jsonl'
+        $parameters = @{ UsageLogPath = $path }
+        foreach ($mode in 'usage-100', 'usage-130-missing-cache', 'usage-recovered') {
+            $run = Invoke-BridgeCase -Parameters $parameters -Environment @{ BRIDGE_TEST_MODE = $mode } -TrackUsage
+            $parameters.ThreadId = (Read-BridgeResult $run).thread_id
+        }
+        $first, $partial, $next = @([IO.File]::ReadAllLines($path, $utf8) | ForEach-Object { ConvertFrom-Json $_ })
+        Assert-Equal $first.input_tokens 100 'starting input'
+        Assert-Equal $partial.usage_basis 'delta' 'partial snapshot basis'
+        Assert-Equal $partial.input_tokens 30 '100 to 130 input delta'
+        Assert-Equal $partial.output_tokens 5 '20 to 25 output delta'
+        Assert-Equal $partial.cached_input_tokens 0 'missing cache delta'
+        Assert-Equal $partial.thread_total_cached_input_tokens 60 'preserved cached baseline'
+        Assert-Equal $partial.cache_write_input_tokens 30 'cache writes capped at the input delta'
+        Assert-Equal $partial.thread_total_cache_write_input_tokens 55 'observed cache-write total'
+        Assert-Equal $partial.reasoning_output_tokens 0 'regressed reasoning delta'
+        Assert-Equal $partial.thread_total_reasoning_output_tokens 8 'preserved reasoning baseline'
+        Assert-Equal $next.input_tokens 20 'next input delta'
+        Assert-Equal $next.cached_input_tokens 5 'recovered cached delta'
+        Assert-Equal $next.cache_write_input_tokens 1 'next cache-write delta'
+        Assert-Equal $next.reasoning_output_tokens 2 'recovered reasoning delta'
+    }
+
     Test-Case 'Resume uses legacy baselines, skips rows without usage, and clamps inverted deltas' {
         $path = Join-Path $testRoot 'legacy-resume.jsonl'
-        $legacy = '{"thread_id":"mock-thread","has_usage":true,"input_tokens":100,"cached_input_tokens":10,"cache_write_input_tokens":10,"output_tokens":20,"reasoning_output_tokens":1}'
+        $legacy = '{"thread_id":"mock-thread","has_usage":true,"input_tokens":100,"cached_input_tokens":10,"output_tokens":20,"reasoning_output_tokens":1}'
         [IO.File]::WriteAllLines($path, @($legacy, 'broken row'), $utf8)
         $parameters = @{ UsageLogPath = $path; ThreadId = 'mock-thread' }
         $run = Invoke-BridgeCase -Parameters $parameters -TrackUsage
@@ -884,6 +1056,7 @@ internal static class MockCodex
         Assert-Equal $result.cached_input_percent 75 'cache rate'
         Assert-Equal $result.reasoning_output_percent 25 'reasoning share'
         Assert-Equal $result.cache_write_input_tokens 8 'cache write field'
+        Assert-Equal $result.unbaselined_calls 0 'legacy unbaselined count'
         Assert-Equal $result.total_tokens 1100 'input plus output only'
         Assert-Equal $result.by_model[0].model 'gpt-6.2-sol' 'model group name'
         Assert-Equal $result.by_model[0].total_tokens 1100 'model group tokens'
@@ -897,6 +1070,101 @@ internal static class MockCodex
         foreach ($part in 'Codex usage (all, all dates)', 'Input:', 'Output:', 'Total:', 'Models:', 'Projects:', 'Recent (2)', $alpha, 'Skipped invalid lines: 2') {
             Assert-True ($text.Output.Contains($part)) "Usage text missing: $part"
         }
+        Assert-Equal ($text.Output.TrimEnd() -split '\r?\n').Count 9 'legacy summary line count'
+        Assert-True ($text.Output -notmatch 'cumulative') 'Unexpected cumulative note for legacy rows.'
+    }
+
+    $mixedPath = Join-Path $testRoot 'mixed-basis.jsonl'
+    $row = ConvertFrom-Json $fixtureLines[0]
+    $row | Add-Member -NotePropertyName usage_basis -NotePropertyValue 'delta'
+    $deltaLine = ConvertTo-Json $row -Compress
+    $row.usage_basis = 'thread_cumulative'
+    $row.model = 'cumulative-model'
+    $row.thread_id = 'resumed'
+    $row.project = 'cumulative-project'
+    $row.input_tokens = 48000
+    $row.output_tokens = 2000
+    $row.PSObject.Properties.Remove('has_usage')
+    [IO.File]::WriteAllLines($mixedPath, @($fixtureLines[0], $deltaLine, (ConvertTo-Json $row -Compress)), $utf8)
+
+    Test-Case 'Mixed usage keeps legacy and delta totals and groups separate from cumulative snapshots' {
+        $result = Read-UsageResult (Invoke-UsageCase @{ UsageLogPath = $mixedPath; Last = 3; AsJson = $true })
+        Assert-Equal $result.calls 3 'all matching calls'
+        Assert-Equal $result.input_tokens 2000 'delta input'
+        Assert-Equal $result.output_tokens 200 'delta output'
+        Assert-Equal $result.total_tokens 2200 'delta total'
+        Assert-Equal $result.cached_input_percent 75 'delta cache rate'
+        Assert-Equal $result.reasoning_output_percent 25 'delta reasoning rate'
+        foreach ($group in 'by_model', 'by_project') {
+            Assert-Equal $result.$group.Count 2 "all $group entries"
+            Assert-Equal $result.$group[0].total_tokens 2200 "delta $group total"
+            Assert-Equal $result.$group[1].total_tokens 0 "cumulative-only $group delta tokens"
+            Assert-Equal $result.$group[1].calls 1 "cumulative-only $group calls"
+        }
+        Assert-Equal $result.unbaselined_calls 1 'unbaselined calls'
+        Assert-Equal $result.unbaselined_input_tokens 48000 'unbaselined input'
+        Assert-Equal $result.unbaselined_cached_input_tokens 750 'unbaselined cached input'
+        Assert-Equal $result.unbaselined_output_tokens 2000 'unbaselined output'
+        Assert-Equal $result.unbaselined_reasoning_output_tokens 25 'unbaselined reasoning'
+        Assert-Equal $result.unbaselined_total_tokens 50000 'unbaselined total'
+        Assert-Equal ($result.recent.usage_basis -join ',') 'thread_cumulative,delta,delta' 'recent basis in ledger order'
+        $run = Invoke-UsageCase @{ UsageLogPath = $mixedPath; Last = 3 }
+        Assert-Equal $run.ExitCode 0 'mixed summary exit'
+        $lines = $run.Output.TrimEnd() -split '\r?\n'
+        Assert-True ($lines -ccontains ('Unbaselined cumulative (excluded from delta totals): 1 calls | {0:N0} tokens ({1:N0} in / {2:N0} out)' -f 50000,48000,2000)) 'Missing separate cumulative total.'
+        Assert-True ($run.Output.Contains((' | Total: {0:N0}' -f 2200))) 'Inflated delta summary.'
+        $marked = @($lines -match '\[cumulative\]$')
+        Assert-Equal $marked.Count 1 'cumulative marker count'
+        Assert-True ($marked[0].Contains('cumulative-model cumulative-project')) 'Wrong recent record marked.'
+    }
+
+    Test-Case 'A cumulative-only selection counts the call with zero delta tokens' {
+        $options = @{ UsageLogPath = $mixedPath; Last = 1 }
+        $result = Read-UsageResult (Invoke-UsageCase ($options + @{ AsJson = $true }))
+        Assert-Equal $result.calls 1 'cumulative-only calls'
+        Assert-Equal $result.duration_ms 123 'cumulative-only duration'
+        Assert-Equal $result.total_tokens 0 'cumulative-only delta tokens'
+        Assert-Equal $result.by_model.Count 1 'cumulative-only model count'
+        Assert-Equal $result.unbaselined_calls 1 'limited cumulative calls'
+        Assert-Equal $result.unbaselined_total_tokens 50000 'limited cumulative tokens'
+        Assert-Equal $result.recent.Count 1 'limited recent row count'
+        $run = Invoke-UsageCase $options
+        Assert-Equal $run.ExitCode 0 'cumulative-only text exit'
+        Assert-True ($run.Output.Contains('Unbaselined cumulative') -and $run.Output.Contains('[cumulative]') -and
+            !$run.Output.Contains('No matching')) 'Cumulative-only result was hidden.'
+        $run = Invoke-UsageCase @{ UsageLogPath = $mixedPath; ThreadId = 'today' }
+        Assert-Equal $run.ExitCode 0 'delta-only text exit'
+        Assert-Equal ($run.Output.TrimEnd() -split '\r?\n').Count 4 'delta-only summary line count'
+        Assert-True ($run.Output -notmatch 'cumulative') 'Excluded snapshot leaked into the delta-only text.'
+    }
+
+    Test-Case 'A failed resume without usage counts toward calls and duration without an unbaselined snapshot' {
+        $path = Join-Path $testRoot 'failed-resume-summary.jsonl'
+        $parameters = @{ UsageLogPath = $path }
+        $run = Invoke-BridgeCase -Parameters $parameters -Environment @{ BRIDGE_TEST_MODE = 'usage-100' } -TrackUsage
+        $parameters.ThreadId = (Read-BridgeResult $run).thread_id
+        $run = Invoke-BridgeCase -Parameters $parameters -Environment @{ BRIDGE_TEST_MODE = 'error' } -TrackUsage
+        [void](Read-BridgeResult $run 23)
+        $ok, $failedResume = @([IO.File]::ReadAllLines($path, $utf8) | ForEach-Object { ConvertFrom-Json $_ })
+        Assert-Equal $failedResume.usage_basis 'thread_cumulative' 'failed resume ledger basis'
+        Assert-Equal $failedResume.has_usage $false 'failed resume usage flag'
+        $duration = $ok.duration_ms + $failedResume.duration_ms
+        $options = @{ UsageLogPath = $path; Last = 2 }
+        $result = Read-UsageResult (Invoke-UsageCase ($options + @{ AsJson = $true }))
+        foreach ($summary in $result, $result.by_model[0], $result.by_project[0]) {
+            Assert-Equal $summary.calls 2 'matching calls'
+            Assert-Equal $summary.succeeded 1 'successful calls'
+            Assert-Equal $summary.failed 1 'failed calls'
+            Assert-Equal $summary.with_usage 1 'calls with usage'
+            Assert-Equal $summary.duration_ms $duration 'combined duration'
+            Assert-Equal $summary.total_tokens 120 'delta input plus output'
+        }
+        Assert-Equal $result.unbaselined_calls 0 'unbaselined calls'
+        Assert-Equal $result.unbaselined_total_tokens 0 'unbaselined tokens'
+        $run = Invoke-UsageCase $options
+        Assert-Equal $run.ExitCode 0 'failure summary exit'
+        Assert-True ($run.Output.Contains(('Calls: 2 (1 ok, 1 error) | Duration: {0:N0} ms' -f $duration))) 'Missing calls or duration.'
+        Assert-True ($run.Output -notmatch 'cumulative') 'Empty usage counted as cumulative.'
     }
 
     Test-Case 'Usage rejects incomplete timestamps, malformed counters, and impossible subsets' {
@@ -911,7 +1179,7 @@ internal static class MockCodex
             @{ field = 'cached_input_tokens'; value = 1001 }, @{ field = 'reasoning_output_tokens'; value = 101 },
             @{ field = 'cache_write_input_tokens'; value = -1 }, @{ field = 'input_tokens'; value = '1000' },
             @{ field = 'duration_ms'; value = 0.5 }, @{ field = 'duration_ms'; value = $null },
-            @{ field = 'thread_total_output_tokens'; value = -1 }
+            @{ field = 'thread_total_output_tokens'; value = -1 }, @{ field = 'usage_basis'; value = 'unknown' }
         )
         $invalid = @(foreach ($check in $checks) {
             $row = ConvertFrom-Json -InputObject $valid

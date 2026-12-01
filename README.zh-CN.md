@@ -35,7 +35,7 @@ flowchart TD
   - **省流模式（额度紧缺时随时切换）**：常规明确的代码开发也交给 `sol`；`astra` 专注高难代码、复杂 Bug、科研/数据分析与阶段审计。
 - **开局播报默认配置 & 高风险方案红队体检**：首次启动时 Gemini 一句话报出当前模式、模型与思考深度，随时可口头切换；遇到重大架构改动或科研新方案时，先由 Gemini 与你定好理想方向，再请 `astra` 只做致命硬伤体检，并由 Gemini 过滤掉过度防御建议。
 - **极度省 Token 的流式桥接脚本（`codex-bridge.ps1`）**：
-  - 自动定位本机最新 `codex.exe`（完美兼容微软商店 / WindowsApps 桌面端自动更新后的版本号变化），无需写死路径。
+  - 自动定位本机最新 `codex.exe`（兼容微软商店 / WindowsApps 桌面端自动更新后的版本号变化）以及 npm 全局安装的 `codex.cmd`，无需写死路径。
   - 在脚本内部逐行流式解析 `codex exec --json`，吞掉冗长的工具调用日志和噪音警告，只把 `STATUS`、`THREAD_ID`、`MODEL`、`EFFORT`、`EXIT_CODE` 和精简最终答复（或有上限的错误摘要）回传给 Gemini。
   - 彻底解决 Windows PowerShell 5.1 下非交互终端 stdin 阻塞与中文 UTF-8 乱码问题。
   - 支持按 `THREAD_ID` 续聊、续聊中途切换模型/思考深度、`-TimeoutSeconds` 超时终止与临时文件清理，以及多路并发安全。
@@ -68,6 +68,8 @@ cd gemini-harness-gpt
 
 后续拉取更新只需重新运行 `.\install.ps1`；如需卸载，运行 `.\install.ps1 -Uninstall`。
 
+> **排坑提示（找不到 `codex`？）**：如果在受限终端下自动定位失败，或使用自定义路径安装，可设置环境变量 `CODEX_EXE_PATH` 指向 `codex.exe`（或 `codex.cmd` / `.bat`），例如 `$env:CODEX_EXE_PATH = "C:\path\to\codex.exe"`。
+
 ### 2. 在任意 Antigravity 对话里启用
 
 打开你的任意项目，直接对 Gemini 说一句：
@@ -90,12 +92,19 @@ Gemini 会加载技能、用一句话报出当前默认模型与思考深度，�
 支持 **3 种方式**自由调整模式与模型（方便不同账号或套餐的用户）：
 
 1. **直接在对话框里说（最省心）**：例如“切省流模式”、“这次全程用 Astra”或“把默认模型改成 `o3`，思考深度用 `high`”。
-2. **通过环境变量覆盖**（无需修改脚本源码）：
+2. **通过环境变量覆盖**（无需修改脚本源码；若换成不支持 `xhigh` 的模型，请同时设置 `CODEX_PARTNER_DEFAULT_EFFORT`，两个档位也可以指向同一个模型）：
    - `CODEX_PARTNER_SOL_MODEL`（覆盖 `-Tier sol` 对应的模型名）
    - `CODEX_PARTNER_ASTRA_MODEL`（覆盖 `-Tier astra` 对应的模型名）
    - `CODEX_PARTNER_DEFAULT_EFFORT`（覆盖档位默认思考深度：`low` / `medium` / `high` / `xhigh`）
-   - `CODEX_EXE_PATH`（可选，手动指定 `codex.exe` 路径）
+   - `CODEX_EXE_PATH`（可选，手动指定 `codex.exe`、`codex.cmd` 或 `.bat` 路径）
    - `CODEX_PARTNER_USAGE_LOG`（可选，自定义本地 Token 账本 JSONL 路径，设为 `off` 可关闭记录）
+
+   ```powershell
+   # 成对覆盖示例（例如换为支持 high 档位的模型）
+   [Environment]::SetEnvironmentVariable("CODEX_PARTNER_SOL_MODEL", "gpt-5.4-mini", "User")
+   [Environment]::SetEnvironmentVariable("CODEX_PARTNER_ASTRA_MODEL", "gpt-5.4", "User")
+   [Environment]::SetEnvironmentVariable("CODEX_PARTNER_DEFAULT_EFFORT", "high", "User")
+   ```
 3. **调用脚本时直接传参**：显式传入 `-Model <模型名>` 和/或 `-ReasoningEffort <档位>`，优先级始终高于 `-Tier` 和环境变量。
 
 ---
@@ -132,7 +141,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\codex-bridge.Tests.p
 ## 安全与隐私说明
 
 - `codex-bridge.ps1` 不会保存任何密钥，也不会修改 `~/.codex/config.toml` 或登录凭证文件，仅复用你本机已有的 Codex 登录态；需要注意的是，常规 `codex exec` 会按 Codex 默认行为在本地 `~/.codex/` 记录会话历史以支持 `THREAD_ID` 续聊。
-- Token 用量小账本默认写入用户本机的 `$HOME\.gemini\codex-partner\usage.jsonl`（位于业务代码仓之外），只记录精简元数据（时间、项目目录名、会话 ID、模型/思考深度、耗时与单次增量 Token，不保存提示词正文或完整本机绝对路径）；如需自定义路径可通过 `-UsageLogPath` 或 `CODEX_PARTNER_USAGE_LOG` 指定（请避免指向公开 Git 仓库），也可设为 `off` 或传 `-NoUsageLog` 关闭。卸载 Skill（`install.ps1 -Uninstall`）不会删除你的历史账本。
+- Token 用量小账本默认写入用户本机的 `$HOME\.gemini\codex-partner\usage.jsonl`（位于业务代码仓之外），只记录精简元数据（时间、项目目录名、会话 ID、模型/思考深度、耗时，以及存在会话基线时的单次增量 Token；无历史基线的续聊累计记录会在 `codex-usage.ps1` 中单独列出，避免虚高当日总量；不保存提示词正文或完整本机绝对路径）。如需自定义路径可通过 `-UsageLogPath` 或 `CODEX_PARTNER_USAGE_LOG` 指定（请避免指向公开 Git 仓库），也可设为 `off` 或传 `-NoUsageLog` 关闭。卸载 Skill（`install.ps1 -Uninstall`）不会删除你的历史账本。
 - `install.ps1` 内置根目录、`$HOME`、符号链接/重解析点防护以及归属标记校验，确保安装与卸载不会误覆盖或误删无关文件。
 - 续聊模式（`-ThreadId`）会强制拒绝显式传入 `-Sandbox`，避免误以为只读限制会在可写历史会话上生效。
 - 涉及敏感代码仓时，建议探索与审查一律使用 `-Sandbox read-only`，确认方案后再切到 `-Sandbox workspace-write`。

@@ -35,7 +35,7 @@ flowchart TD
   - **Saver mode (switch anytime in chat)**: Offloads routine, well-defined coding tasks to `sol` while reserving `astra` for hard coding, complex bugs, research/data analysis, and audits.
 - **Upfront Default Reporting & High-Stakes Design Red-Teaming**: On first activation in a chat, Gemini briefly states the active mode, models, and reasoning effort so you can override anytime. For major architecture changes or novel research plans, Gemini aligns on the ideal design with you first, then asks `astra` strictly for fatal flaws while filtering out overly defensive suggestions.
 - **Token-Lean Bridge (`codex-bridge.ps1`)**:
-  - Automatically discovers `codex.exe` (including Microsoft Store / WindowsApps desktop installations across auto-updates) with no hardcoded paths.
+  - Automatically discovers `codex.exe` (including Microsoft Store / WindowsApps desktop installations across auto-updates) as well as npm-installed `codex.cmd` shims, with no hardcoded paths.
   - Streams and parses `codex exec --json` internally so massive tool-call logs never bloat Gemini's context window — returning only `STATUS`, `THREAD_ID`, `MODEL`, `EFFORT`, `EXIT_CODE`, and the concise final reply (or a bounded error summary).
   - Solves Windows PowerShell 5.1 non-TTY stdin blocking and UTF-8 / CJK encoding pitfalls cleanly.
   - Supports explicit `THREAD_ID` resumption, mid-thread model/effort switching, optional `-TimeoutSeconds` with process-tree cleanup, and safe concurrent invocations.
@@ -68,6 +68,8 @@ cd gemini-harness-gpt
 
 To update later after pulling new changes, simply re-run `.\install.ps1`. To remove it, run `.\install.ps1 -Uninstall`.
 
+> **Tip (`codex` not found?)**: If auto-discovery fails in a restricted shell or you use a custom install location, set `CODEX_EXE_PATH` to your `codex.exe` (or `codex.cmd` / `.bat`) path, e.g. `$env:CODEX_EXE_PATH = "C:\path\to\codex.exe"`.
+
 ### 2. Activate in Any Antigravity Conversation
 
 Open any project in Antigravity and say:
@@ -90,12 +92,19 @@ Out of the box, the two semantic tiers map to:
 You can customize modes and models in **three ways**:
 
 1. **In chat (easiest)**: Just tell Gemini *"Switch to Saver mode"*, *"Use `o3` with `high` for this session"*, or *"Change my default `sol` and `astra` models to ..."*.
-2. **Via environment variables** (applies globally without editing scripts):
+2. **Via environment variables** (applies globally without editing scripts — when switching to a model that does not support `xhigh`, set `CODEX_PARTNER_DEFAULT_EFFORT` together with your model; both tiers can also point to the same model):
    - `CODEX_PARTNER_SOL_MODEL` (overrides `-Tier sol` model)
    - `CODEX_PARTNER_ASTRA_MODEL` (overrides `-Tier astra` model)
    - `CODEX_PARTNER_DEFAULT_EFFORT` (overrides default effort for tiers; `low`, `medium`, `high`, or `xhigh`)
-   - `CODEX_EXE_PATH` (optional explicit path to `codex.exe`)
+   - `CODEX_EXE_PATH` (optional explicit path to `codex.exe`, `codex.cmd`, or `.bat`)
    - `CODEX_PARTNER_USAGE_LOG` (optional custom path for the local usage JSONL ledger, or set to `off` to disable logging)
+
+   ```powershell
+   # Paired example (e.g., mapping both tiers to a model using "high" effort)
+   [Environment]::SetEnvironmentVariable("CODEX_PARTNER_SOL_MODEL", "gpt-5.4-mini", "User")
+   [Environment]::SetEnvironmentVariable("CODEX_PARTNER_ASTRA_MODEL", "gpt-5.4", "User")
+   [Environment]::SetEnvironmentVariable("CODEX_PARTNER_DEFAULT_EFFORT", "high", "User")
+   ```
 3. **Direct bridge flags**: Pass `-Model <slug>` and/or `-ReasoningEffort <level>` directly to `codex-bridge.ps1` (explicit flags always take precedence over `-Tier` and environment variables).
 
 ---
@@ -132,7 +141,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\codex-bridge.Tests.p
 ## Security & Privacy Notes
 
 - `codex-bridge.ps1` never stores credentials or edits `~/.codex/config.toml` or auth files; it reuses your existing local Codex login. Note that standard `codex exec` runs persist local session history under `~/.codex/` so `THREAD_ID` resumption works.
-- By default, local token usage logs are written to `$HOME\.gemini\codex-partner\usage.jsonl` (outside any project repository) and store only compact per-call metadata (timestamp, project folder name, thread ID, model/effort, duration, and per-call delta tokens — not raw prompts or full local paths). You can redirect the log via `-UsageLogPath` / `CODEX_PARTNER_USAGE_LOG` (avoid pointing it inside a public Git repo) or disable it with `CODEX_PARTNER_USAGE_LOG=off` / `-NoUsageLog`. Uninstalling the skill via `install.ps1 -Uninstall` preserves your historical ledger.
+- By default, local token usage logs are written to `$HOME\.gemini\codex-partner\usage.jsonl` (outside any project repository) and store only compact per-call metadata (timestamp, project folder name, thread ID, model/effort, duration, and per-call delta tokens whenever a thread baseline exists — unbaselined resumed calls are listed separately in `codex-usage.ps1` so daily totals are never inflated; raw prompts and full local paths are never stored). You can redirect the log via `-UsageLogPath` / `CODEX_PARTNER_USAGE_LOG` (avoid pointing it inside a public Git repo) or disable it with `CODEX_PARTNER_USAGE_LOG=off` / `-NoUsageLog`. Uninstalling the skill via `install.ps1 -Uninstall` preserves your historical ledger.
 - `install.ps1` guards against root/home/symlink paths and tracks ownership via a marker file so uninstall and updates will not overwrite or delete unrelated files.
 - Resume calls (`-ThreadId`) explicitly reject `-Sandbox` to prevent accidental false assumptions about read-only permissions on a writable session.
 - Always review sensitive repositories before running `workspace-write` delegations, and use `-Sandbox read-only` for audits and exploration.

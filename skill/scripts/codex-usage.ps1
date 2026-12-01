@@ -24,14 +24,17 @@ function Test-UsageInteger($value) {
     ($value -is [int] -or $value -is [long]) -and $value -ge 0
 }
 
-function Measure-Usage($rows) {
+function Measure-Usage($rows, [string] $TokenBasis = 'delta') {
     $summary = [ordered]@{ calls = 0; succeeded = 0; failed = 0; with_usage = 0 }
     foreach ($field in $counterFields) { $summary[$field] = [decimal]0 }
     foreach ($row in $rows) {
         $summary.calls++
         if ($row.status -eq 'ok') { $summary.succeeded++ } else { $summary.failed++ }
         if ($row.has_usage -eq $true) { $summary.with_usage++ }
-        foreach ($field in $counterFields) { $summary[$field] += $row.$field }
+        $summary.duration_ms += $row.duration_ms
+        if ($row.usage_basis -ceq $TokenBasis) {
+            foreach ($field in $tokenFields) { $summary[$field] += $row.$field }
+        }
     }
     $summary.total_tokens = $summary.input_tokens + $summary.output_tokens
     $summary.cached_input_percent = 0
@@ -122,6 +125,11 @@ try {
                             throw 'Invalid timestamp.'
                         }
                         if ($row.status -isnot [string] -or $row.status -cnotmatch '\A(ok|error)\z') { throw 'Invalid status.' }
+                        $basis = 'delta'
+                        if ($row.PSObject.Properties['usage_basis']) {
+                            $basis = $row.usage_basis
+                            if ($basis -isnot [string] -or $basis -cnotmatch '\A(delta|thread_cumulative)\z') { throw 'Invalid usage_basis.' }
+                        }
                         $entry = [ordered]@{
                             time = $instant
                             line = $lineNumber
@@ -129,6 +137,7 @@ try {
                             project = [string]$row.project
                             status = $row.status
                             has_usage = $row.has_usage
+                            usage_basis = $basis
                             thread_id = [string]$row.thread_id
                         }
                         foreach ($field in $counterFields) {
@@ -141,6 +150,8 @@ try {
                         if ($entry.cached_input_tokens -gt $entry.input_tokens -or $entry.reasoning_output_tokens -gt $entry.output_tokens) {
                             throw 'Token subset exceeds its total.'
                         }
+                        $entry.unbaselined = $basis -ceq 'thread_cumulative' -and
+                            ($entry.has_usage -eq $true -or $entry.input_tokens -gt 0 -or $entry.output_tokens -gt 0)
                     } catch {
                         $skipped++
                         continue
@@ -160,6 +171,7 @@ try {
     $rows = $matchedRows.ToArray()
     if ($limit -gt 0) { $rows = @($rows | Sort-Object time, line -Descending | Select-Object -First $limit) }
     $summary = Measure-Usage $rows
+    $unbaselined = Measure-Usage ($rows.Where({ $_.unbaselined })) -TokenBasis 'thread_cumulative'
     $projects = @(Group-Usage $rows 'project')
     $result = [ordered]@{
         period = $Period
@@ -169,6 +181,8 @@ try {
         ledger_exists = $ledgerExists
     }
     foreach ($entry in $summary.GetEnumerator()) { $result[$entry.Key] = $entry.Value }
+    $result.unbaselined_calls = $unbaselined.calls
+    foreach ($field in ($tokenFields + 'total_tokens')) { $result["unbaselined_$field"] = $unbaselined[$field] }
     $result.skipped_lines = $skipped
     $result.by_model = @(Group-Usage $rows 'model')
     $result.project_count = $projects.Count
@@ -181,6 +195,8 @@ try {
                     model = $row.model
                     project = $row.project
                     thread_id = $row.thread_id
+                    usage_basis = $row.usage_basis
+                    unbaselined = $row.unbaselined
                     input_tokens = $row.input_tokens
                     output_tokens = $row.output_tokens
                     duration_ms = $row.duration_ms
@@ -195,20 +211,25 @@ try {
     } else {
         $lines = @("Codex usage ($Period, $range)")
         if (!$ledgerExists) { $lines += 'Usage ledger not found.' }
-        elseif (!$summary.calls) { $lines += 'No matching Codex runs.' }
-        else {
+        elseif (!$rows.Count) { $lines += 'No matching Codex runs.' }
+        if ($summary.calls) {
             $lines += 'Calls: {0} ({1} ok, {2} error) | Duration: {3:N0} ms' -f $summary.calls, $summary.succeeded, $summary.failed, $summary.duration_ms
             $lines += 'Input: {0:N0} (cached {1:N0} / {2:F1}%) | Output: {3:N0} (reasoning {4:N0} / {5:F1}%) | Total: {6:N0}' -f
                 $summary.input_tokens, $summary.cached_input_tokens, $summary.cached_input_percent,
                 $summary.output_tokens, $summary.reasoning_output_tokens, $summary.reasoning_output_percent, $summary.total_tokens
             $lines += 'Models: ' + (Format-UsageGroups $result.by_model 'model')
             if ($result.project_count -gt 1) { $lines += 'Projects: ' + (Format-UsageGroups $result.by_project 'project') }
-            if ($limit -gt 0) {
-                $lines += "Recent ($($result.recent.Count))"
-                foreach ($row in $result.recent) {
-                    $lines += '{0} {1} {2} {3:N0} in / {4:N0} out {5:N0} ms {6}' -f $row.local_time.Substring(0, 19).Replace('T', ' '),
-                        $row.model, $row.project, $row.input_tokens, $row.output_tokens, $row.duration_ms, $row.status
-                }
+        }
+        if ($unbaselined.calls) {
+            $lines += 'Unbaselined cumulative (excluded from delta totals): {0} calls | {1:N0} tokens ({2:N0} in / {3:N0} out)' -f
+                $unbaselined.calls, $unbaselined.total_tokens, $unbaselined.input_tokens, $unbaselined.output_tokens
+        }
+        if ($result.recent.Count) {
+            $lines += "Recent ($($result.recent.Count))"
+            foreach ($row in $result.recent) {
+                $marker = if ($row.unbaselined) { ' [cumulative]' } else { '' }
+                $lines += '{0} {1} {2} {3:N0} in / {4:N0} out {5:N0} ms {6}{7}' -f $row.local_time.Substring(0, 19).Replace('T', ' '),
+                    $row.model, $row.project, $row.input_tokens, $row.output_tokens, $row.duration_ms, $row.status, $marker
             }
         }
         if ($skipped) { $lines += "Skipped invalid lines: $skipped" }

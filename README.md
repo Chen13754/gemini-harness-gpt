@@ -33,7 +33,9 @@ flowchart TD
 - **Two Quota Modes (Rich vs. Saver) & Chat-Native Switching**:
   - **Rich mode (default)**: `astra` handles coding, research, data analysis, complex debugging, and isolated audits for maximum first-pass quality, while `sol` handles clear, labor-intensive chores (environment setup, downloads, Git/GitHub ops, linting, privacy scans, and routine checks).
   - **Saver mode (switch anytime in chat)**: Offloads routine, well-defined coding tasks to `sol` while reserving `astra` for hard coding, complex bugs, research/data analysis, and audits.
-- **Upfront Default Reporting & High-Stakes Design Red-Teaming**: On first activation in a chat, Gemini briefly states the active mode, models, and reasoning effort so you can override anytime. For major architecture changes or novel research plans, Gemini aligns on the ideal design with you first, then asks `astra` strictly for fatal flaws while filtering out overly defensive suggestions.
+- **Upfront Default Reporting & Flexible Design Modes (Strong vs. Light Gemini)**: On first activation in a chat, Gemini briefly states the active modes, models, and reasoning effort so you can override anytime.
+  - **Strong-Gemini mode (default)**: For major architecture or novel research plans, Gemini co-designs the ideal direction with you first, then asks `astra` to red-team for fatal flaws (allowing a concise alternative if a clearly superior route exists), presenting *real blockers* vs. *conservative preferences* transparently for your call.
+  - **Light-Gemini mode (switchable in chat)**: Ideal when pairing a lighter/faster Gemini model with `astra` — Gemini stays purely your intent organizer and plain-language translator while `astra` leads design with **two contrasting options (ambitious/clean vs. minimal/pragmatic)** and unfiltered, plain-language risk reporting.
 - **Token-Lean Bridge (`codex-bridge.ps1`)**:
   - Automatically discovers `codex.exe` (including Microsoft Store / WindowsApps desktop installations across auto-updates) as well as npm-installed `codex.cmd` shims, with no hardcoded paths.
   - Streams and parses `codex exec --json` internally so massive tool-call logs never bloat Gemini's context window — returning only `STATUS`, `THREAD_ID`, `MODEL`, `EFFORT`, `EXIT_CODE`, and the concise final reply (or a bounded error summary).
@@ -91,7 +93,7 @@ Out of the box, the two semantic tiers map to:
 
 You can customize modes and models in **three ways**:
 
-1. **In chat (easiest)**: Just tell Gemini *"Switch to Saver mode"*, *"Use `o3` with `high` for this session"*, or *"Change my default `sol` and `astra` models to ..."*.
+1. **In chat (easiest)**: Just tell Gemini *"Switch to Saver mode"*, *"Switch to Light-Gemini mode"*, *"Use `o3` with `high` for this session"*, or *"Change my default `sol` and `astra` models to ..."*.
 2. **Via environment variables** (applies globally without editing scripts — when switching to a model that does not support `xhigh`, set `CODEX_PARTNER_DEFAULT_EFFORT` together with your model; both tiers can also point to the same model):
    - `CODEX_PARTNER_SOL_MODEL` (overrides `-Tier sol` model)
    - `CODEX_PARTNER_ASTRA_MODEL` (overrides `-Tier astra` model)

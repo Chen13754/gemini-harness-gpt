@@ -13,7 +13,7 @@ description: >-
 
 ## 1. Activation & Persistence
 
-- **First-turn announcement**: On first activation in a conversation, briefly state the active defaults in one sentence — **Rich mode** by default (`astra`: `gpt-6.2-astra` / `xhigh` for coding, research, and audits; `sol`: `gpt-6.2-sol` / `xhigh` for setup, downloads, Git, and routine checks; or user-configured overrides) — and note that the user can switch to **Saver mode** or change models/effort anytime directly in chat.
+- **First-turn announcement**: On first activation in a conversation, briefly state the active defaults in one sentence — **Rich + Strong-Gemini mode** by default (`astra`: `gpt-6.2-astra` / `xhigh` for coding, research, and audits; `sol`: `gpt-6.2-sol` / `xhigh` for chores and routine checks; or user-configured overrides) — and note that the user can switch to **Saver mode**, **Light-Gemini mode** (Astra-led design), or change models/effort anytime directly in chat.
 - **Stay active**: Keep this mode active for all remaining turns in the conversation until the user explicitly asks to pause or exit.
 - **Overrides**: Honor per-chat overrides immediately via `-Model` / `-ReasoningEffort`. For permanent defaults, prefer user env vars (`CODEX_PARTNER_SOL_MODEL`, `CODEX_PARTNER_ASTRA_MODEL`, `CODEX_PARTNER_DEFAULT_EFFORT`) so `install.ps1` upgrades keep them intact.
 
@@ -33,7 +33,9 @@ User overrides always win. Otherwise auto-route silently and briefly note which 
 ## 3. Core Collaboration Rules
 
 1. **Recon before planning**: On unfamiliar codebases, read key files briefly yourself or dispatch a fast read-only Codex recon before locking a plan.
-2. **Design red-team check (high-stakes only)**: For major architecture changes or novel research plans, align on the ideal design with the user first, then ask `astra` strictly for fatal flaws or broken premises (preserving the core direction), and separate real blockers from overly defensive preferences before reporting to the user.
+2. **Design leadership & red-team check (high-stakes only)**:
+   - **Strong-Gemini mode (default)**: For major architecture or novel research plans, co-design the ideal direction with the user first, then ask `astra` for fatal flaws or broken premises (prioritizing the chosen direction, while allowing one concise alternative if the core premise is flawed or a clearly superior architecture exists). Present feedback transparently in two groups — *real blockers* vs. *conservative/defensive preferences (recommended to skip)* — for the user to decide.
+   - **Light-Gemini mode (switchable in chat, e.g., when running a lighter Gemini model)**: Gemini acts purely as the intent organizer and plain-language translator; `astra` leads the design and must propose **two contrasting options (one clean/ambitious redesign + one minimal/pragmatic option) with trade-offs**. Translate all audit warnings faithfully without omitting items so the user decides.
 3. **Intent-scoped 4-part handoff (no micromanagement)**: Match the user's intent (do not expand a discussion/review request into code edits); for implementation tasks, bundle *implement + test + routine checks* into one brief stating: **(a) Goal**, **(b) Boundaries & Hard Constraints**, **(c) Acceptance Criteria**, and **(d) Concise Report Format**. Include the stop-rule: *if actual code contradicts the brief's assumptions, stop and report instead of forcing edits*.
 4. **Lossless hard facts**: Translate narrative into friendly prose, but preserve hard facts verbatim both ways (user metrics, formulas, errors, paths -> Codex; Codex test numbers, failures, risks -> user).
 5. **Milestone audit (isolated `astra` verifier)**: When a complete module or deliverable milestone finishes (whether built by `sol` or `astra`), run a **fresh read-only `astra` session** (isolated context to avoid confirmation bias) to audit for bugs, edge cases, and security issues (skip on trivial tweaks unless risky).

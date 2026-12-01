@@ -30,9 +30,10 @@ flowchart TD
 ### Key Features
 
 - **On-Demand Global Skill, Persistent Per Conversation**: Inactive by default (near-zero context overhead). Say *"Enable Codex partner"* / *"开启 Codex 协作"* in any project conversation, and it stays active for that entire chat until you turn it off.
-- **Two Quota Modes (Rich vs. Saver) & Chat-Native Switching**:
-  - **Rich mode (default)**: `astra` handles coding, research, data analysis, complex debugging, and isolated audits for maximum first-pass quality, while `sol` handles clear, labor-intensive chores (environment setup, downloads, Git/GitHub ops, linting, privacy scans, and routine checks).
-  - **Saver mode (switch anytime in chat)**: Offloads routine, well-defined coding tasks to `sol` while reserving `astra` for hard coding, complex bugs, research/data analysis, and audits.
+- **3-Layer Task Spectrum + Two Quota Modes (Rich vs. Saver)**: Tasks are routed by two objective criteria — **ambiguity** and **subtle-bug risk** (not line count) — and switching modes simply slides one cutoff line:
+  - **L1 Mechanical / Deterministic** (always `sol`): repo structure recon, boilerplate/bulk renames, workspace setup, local Git/file ops, running tests/lint/privacy scans, factual notes.
+  - **L2 Standard Engineering** (`astra` in **Rich mode [default]**; `sol` in **Saver mode**): routine feature modules, standard refactors, module unit tests, applying clear audit fix lists.
+  - **L3 High-Ambiguity / Subtle-Risk** (always `astra`): research validation, data analysis/metrics, tricky root-cause bugs, core algorithms/concurrency/security, and isolated milestone audits.
 - **Upfront Default Reporting & Flexible Design Modes (Strong vs. Light Gemini)**: On first activation in a chat, Gemini briefly states the active modes, models, and reasoning effort so you can override anytime.
   - **Strong-Gemini mode (default)**: For major architecture or novel research plans, Gemini co-designs the ideal direction with you first, then asks `astra` to red-team for fatal flaws (allowing a concise alternative if a clearly superior route exists), presenting *real blockers* vs. *conservative preferences* transparently for your call.
   - **Light-Gemini mode (switchable in chat)**: Ideal when pairing a lighter/faster Gemini model with `astra` — Gemini stays purely your intent organizer and plain-language translator while `astra` leads design with **two contrasting options (ambitious/clean vs. minimal/pragmatic)** and unfiltered, plain-language risk reporting.
@@ -88,8 +89,8 @@ Out of the box, the two semantic tiers map to:
 
 | Tier (`-Tier`) | Default Model | Default Effort | Rich Mode (Default) | Saver Mode (Quota-Tight) |
 | :--- | :--- | :--- | :--- | :--- |
-| `astra` | `gpt-6.2-astra` | `xhigh` | All coding/dev, research, data analysis, hard bugs, isolated audits | Hard coding, complex bugs, research/data analysis, isolated audits |
-| `sol` | `gpt-6.2-sol` | `xhigh` | Chores: env setup, downloads, Git/GitHub ops, lint, privacy/routine checks | All chores **plus** standard, well-defined coding tasks |
+| `astra` | `gpt-6.2-astra` | `xhigh` | **L2 + L3**: Standard engineering, module tests, audit fixes, research, data analysis, subtle/hard bugs, isolated audits | **L3 only**: High-ambiguity or subtle-risk work (research, data/metrics, core algorithms/concurrency/security, hard bugs, isolated audits) |
+| `sol` | `gpt-6.2-sol` | `xhigh` | **L1 only**: Structure recon, boilerplate/bulk renames, workspace setup, local Git/file ops, running checks/scans | **L1 + L2**: All L1 mechanical work **plus** routine feature modules, standard refactors, module tests, and explicit audit fixes |
 
 You can customize modes and models in **three ways**:
 

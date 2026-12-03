@@ -1,0 +1,98 @@
+# Codex Partner — Operations Reference
+
+Read this file on demand when you need full script flags, token usage queries, `-Worktree` delivery steps, failure recovery, Windows troubleshooting, or Light-Gemini mode details.
+
+## 1. Script Flags & Environment Variables
+
+Resolve scripts relative to the skill root (`./scripts/codex-bridge.ps1` and `./scripts/codex-usage.ps1`; default install location: `$HOME\.gemini\config\skills\codex-partner\scripts\`).
+
+### `codex-bridge.ps1`
+
+| Flag | Purpose |
+| :--- | :--- |
+| `-Tier sol\|astra` | Semantic tier (`gpt-6.2-sol` / `gpt-6.2-astra` by default, effort `xhigh`). |
+| `-Model <slug>` | Explicit model override (takes precedence over `-Tier` and env vars). |
+| `-ReasoningEffort <level>` | Override effort (`low`, `medium`, `high`, `xhigh`; `max`/`ultra` also accepted when the user explicitly asks). |
+| `-WorkDir <dir>` | Working directory for Codex (defaults to `.`; always pass explicitly on new write sessions). |
+| `-Sandbox read-only\|workspace-write` | Sandbox for **new** sessions only; rejected when `-ThreadId` is set. |
+| `-ThreadId <id>` | Resume an existing thread serially (supports changing tier, model, or effort). |
+| `-TimeoutSeconds <int>` | Kill the Codex process tree after N seconds (`0` = unlimited). Use `600`–`900` for heavy jobs. |
+| `-Worktree` | Pass `--worktree` for isolated concurrent writes in a Git repo (**new** sessions only; rejected with `-ThreadId`). |
+| `-Prompt <text>` / `-PromptFile <path>` | Prompt input alternatives to UTF-8 pipeline input (`@'...'@`). |
+| `-CodexPath <path>` | Explicit path to `codex.exe`, `codex.cmd`, or `.bat`. |
+| `-UsageLogPath <file>` / `-NoUsageLog` | Redirect or disable silent local token logging. |
+| `-AsJson` | Emit machine-readable JSON instead of plain text. |
+
+**Permanent user overrides (environment variables)** — survive `install.ps1` upgrades:
+- `CODEX_PARTNER_SOL_MODEL`, `CODEX_PARTNER_ASTRA_MODEL`
+- `CODEX_PARTNER_DEFAULT_EFFORT`
+- `CODEX_EXE_PATH`
+- `CODEX_PARTNER_USAGE_LOG` (custom JSONL path, or `off` to disable logging)
+
+### Common Invocation Patterns
+
+```powershell
+# L1 read-only recon (sol / read-only)
+@'
+Inspect repo layout and test entry points. Return paths and facts only.
+'@ | & "<SKILL_DIR>\scripts\codex-bridge.ps1" -WorkDir "<PROJECT_DIR>" -Tier sol -Sandbox read-only -TimeoutSeconds 300
+
+# Isolated milestone audit (fresh astra / read-only)
+@'
+Audit the recent changes for bugs, edge cases, and security issues. Report concrete findings with file/line evidence.
+'@ | & "<SKILL_DIR>\scripts\codex-bridge.ps1" -WorkDir "<PROJECT_DIR>" -Tier astra -Sandbox read-only -TimeoutSeconds 600
+
+# Resume an existing thread serially (never pass -Sandbox)
+@'
+Follow-up instructions or escalation details.
+'@ | & "<SKILL_DIR>\scripts\codex-bridge.ps1" -WorkDir "<PROJECT_DIR>" -ThreadId "<THREAD_ID>" -Tier astra -TimeoutSeconds 600
+```
+
+## 2. On-Demand Token Usage Queries (`codex-usage.ps1`)
+
+`codex-bridge.ps1` silently appends one compact metadata record per run to `$HOME\.gemini\codex-partner\usage.jsonl` (never included in normal replies). Only run `codex-usage.ps1` when the user asks about Codex token spend:
+
+```powershell
+& "<SKILL_DIR>\scripts\codex-usage.ps1" -Period today
+```
+
+- `-Period today|week|month|all`: `week` and `month` cover the last 7 and 30 local calendar days including today.
+- `-Last <int>`: show the N most recent matching runs (scans all dates unless `-Period` is also passed).
+- Filters & output: `-Model <substr>`, `-Project <substr>`, `-ThreadId <id>`, `-UsageLogPath <file>`, `-AsJson`.
+- **Reading the numbers**:
+  - `codex-usage.ps1` reads only the local JSONL file (no network needed).
+  - Delta totals reflect token growth since the last logged baseline for each thread (best-effort silent logging; skipped or unlogged intermediate runs fold into the next logged delta).
+  - Resumed calls without a prior baseline are shown separately (`Unbaselined cumulative`) so they do not inflate delta totals, and `with_usage` shows how many matched calls reported usage counters.
+
+## 3. Parallel `-Worktree` Delivery Loop
+
+Even separate subdirectories inside one Git repo share `.git/index`, branch refs, and build outputs. For concurrent writes in the same repo:
+
+1. **Isolate & report**: Launch each writer with `-Worktree` and require it to report its exact worktree path, branch/commit hash, and whether any changes remain uncommitted.
+2. **Integrate once**: Designate one writer (or sequential merge step) to bring the finished changes onto the target branch/worktree cleanly.
+3. **Verify on the target tree**: Run the isolated read-only `astra` audit and final tests against that integrated target tree. If pushing is authorized, push from that single verified tree.
+
+## 4. Timeouts, Failures & Safe Retries
+
+- Run heavy Codex tasks asynchronously with generous timeouts (`-TimeoutSeconds 600` to `900` plus matching host wait timeout).
+- Inspect both exit code/stderr and `STATUS`: PowerShell parameter-binding errors fail before `-AsJson` can emit JSON.
+- `STATUS: ok` only confirms clean CLI exit — always verify the reply actually meets acceptance criteria.
+- On `STATUS: error`, read `--- ERROR ---` and diagnose plainly.
+- **Before retrying any write, install, or push** after a timeout, disconnect, empty reply, or cleanup error, inspect workspace and remote state first so you do not duplicate edits, commits, or pushes.
+
+## 5. Windows Troubleshooting
+
+- **Execution policy blocked (`Restricted`)**: Invoke scripts explicitly with process-level bypass:
+  ```powershell
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "<SKILL_DIR>\scripts\codex-usage.ps1" -Period today
+  ```
+- **`Codex was not found`**: Run outside sandboxed shell restrictions (AppX/WindowsApps discovery needs host access), or pass `-CodexPath` / set `CODEX_EXE_PATH` to `codex.exe`, `codex.cmd`, or `.bat`.
+- **PowerShell 5.1 prompt quoting**: Always use single-quoted here-strings (`@'...'@`) or UTF-8 `-PromptFile`. Never pass Chinese or code prompts in inline `"..."` (expands `$vars`/backticks and breaks on Chinese curly quotes `“”`).
+- **Sandbox / network blocks**: Prefer keeping dependencies inside the project. When a single command (download, external install, `git push`, `gh`) is blocked by Codex's sandbox/network limits, do not escalate `sol` to `astra` — Gemini runs that single command directly with user authorization and hands the result back.
+
+## 6. Light-Gemini Mode Details
+
+When the user switches to **Light-Gemini mode** (for example, pairing a lighter/faster Gemini model with `astra`):
+- Gemini acts strictly as the user's intent organizer and plain-language translator.
+- `astra` leads the technical or research design and must propose **two contrasting options** — one clean/ambitious redesign and one minimal/pragmatic option — with concrete trade-offs.
+- Translate every audit finding and risk faithfully without dropping items so the user makes the final decision.

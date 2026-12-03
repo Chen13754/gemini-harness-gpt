@@ -384,6 +384,7 @@ try {
         }
         $resultThread = $ThreadId
         if ($PSBoundParameters.ContainsKey('Sandbox')) { throw '-Sandbox cannot be used with -ThreadId (resume).' }
+        if ($Worktree) { throw '-Worktree cannot be used with -ThreadId (resume).' }
     }
     if ($Sandbox -cnotin 'read-only', 'workspace-write') { throw 'Use -Sandbox read-only or workspace-write.' }
     if ($PSBoundParameters.ContainsKey('Tier') -and $Tier -notin 'sol', 'astra') {
@@ -537,6 +538,7 @@ try {
     $stdinFlushing = $false
     $writeFailure = ''
     $eventError = ''
+    $turnInProgress = $false
     $plainError = ''
     $pending = [Collections.Generic.List[Threading.Tasks.Task]]::new()
     while ($stdoutTask -or $stderrTask -or $stdinTask) {
@@ -597,8 +599,16 @@ try {
             try { $event = ConvertFrom-Json -InputObject $line -ErrorAction Stop } catch { continue }
             switch ($event.type) {
                 'thread.started' { if ($event.thread_id) { $resultThread = $event.thread_id } }
+                'turn.started' {
+                    $turnInProgress = $true
+                    $reply = ''
+                    $eventError = ''
+                }
                 'item.completed' { if ($event.item.type -eq 'agent_message') { $reply = [string]$event.item.text } }
                 'turn.completed' {
+                    # A successful turn can follow a recoverable error (for example, a retry).
+                    $turnInProgress = $false
+                    $eventError = ''
                     try {
                         if ($usagePath -and $event.usage) {
                             $counts = Read-UsageCounters $event.usage ''
@@ -609,23 +619,33 @@ try {
                         }
                     } catch { }
                 }
-                'turn.failed'    { if ($event.error.message) { $eventError = Get-BriefError @($event.error.message) } }
-                'error'          { if ($event.message) { $eventError = Get-BriefError @($event.message) } }
+                { $_ -in 'turn.failed', 'error' } {
+                    if ($_ -eq 'turn.failed') {
+                        $turnInProgress = $false
+                        $reply = ''
+                    }
+                    $detail = Get-BriefError @($event.error.message, $event.message)
+                    if ($detail) { $eventError = $detail }
+                    elseif (!$eventError) { $eventError = "codex.exe reported $($event.type)." }
+                }
             }
             $event = $null
         }
     }
     while (!$child.WaitForExit((Get-BridgeWaitMilliseconds))) { }
     $exitCode = $child.ExitCode
+    if ($exitCode -eq 0 -and $eventError) { $exitCode = 1 }
     if ($exitCode -ne 0) {
         $failure = Get-BriefError @($eventError, ($stderrLines -join $newline), $plainError)
         if (!$failure) { $failure = "codex.exe exited with code $exitCode without a diagnostic." }
     } else {
         if ($writeFailure) { throw $writeFailure }
+        $finalText = $null
         if ([IO.File]::Exists($outputFile)) {
             $finalText = [IO.File]::ReadAllText($outputFile, $utf8)
-            if (![string]::IsNullOrWhiteSpace($finalText)) { $reply = $finalText }
         }
+        if (![string]::IsNullOrWhiteSpace($finalText)) { $reply = $finalText }
+        elseif ($turnInProgress) { throw 'codex.exe ended before turn.completed and produced no final reply file content.' }
         if ([string]::IsNullOrWhiteSpace($reply)) { throw 'No valid reply was received from codex.exe.' }
     }
 } catch {

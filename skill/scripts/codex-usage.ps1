@@ -213,7 +213,8 @@ try {
         if (!$ledgerExists) { $lines += 'Usage ledger not found.' }
         elseif (!$rows.Count) { $lines += 'No matching Codex runs.' }
         if ($summary.calls) {
-            $lines += 'Calls: {0} ({1} ok, {2} error) | Duration: {3:N0} ms' -f $summary.calls, $summary.succeeded, $summary.failed, $summary.duration_ms
+            $lines += 'Calls: {0} ({1} ok, {2} error, {3} with usage) | Duration: {4:N0} ms' -f
+                $summary.calls, $summary.succeeded, $summary.failed, $summary.with_usage, $summary.duration_ms
             $lines += 'Input: {0:N0} (cached {1:N0} / {2:F1}%) | Output: {3:N0} (reasoning {4:N0} / {5:F1}%) | Total: {6:N0}' -f
                 $summary.input_tokens, $summary.cached_input_tokens, $summary.cached_input_percent,
                 $summary.output_tokens, $summary.reasoning_output_tokens, $summary.reasoning_output_percent, $summary.total_tokens

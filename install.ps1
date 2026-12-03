@@ -56,12 +56,22 @@ function Install-ManagedFile([IO.Stream] $content, [string] $destination) {
     } finally { [IO.File]::Delete($staged) }
 }
 
+function Set-OwnershipManifest([string] $marker, [string[]] $entries) {
+    if (!$entries.Count) {
+        [IO.File]::Delete($marker)
+        return
+    }
+    $manifest = ($entries -join "`r`n") + "`r`n"
+    $content = [IO.MemoryStream]::new([Text.Encoding]::ASCII.GetBytes($manifest))
+    try { Install-ManagedFile $content $marker } finally { $content.Dispose() }
+}
+
 try {
     $target = Resolve-InstallTarget $TargetDir $source
     if ($args.Count) { throw "Unknown argument: $($args[0])" }
     $root = [IO.Path]::GetPathRoot($target)
     $legacyFiles = 'SKILL.md', 'scripts\codex-bridge.ps1'
-    $files = $legacyFiles + 'scripts\codex-usage.ps1'
+    $files = $legacyFiles + 'scripts\codex-usage.ps1', 'references\operations.md'
 
     # Inspect each component before using it so child paths cannot traverse links.
     $current = $root
@@ -74,7 +84,6 @@ try {
     $marker = Join-Path $target '.gemini-harness-gpt-managed'
     $managed = Assert-PathType $marker $false
     $owned = @()
-    $legacyMarker = $false
     if ($managed) {
         $entries = [IO.File]::ReadAllLines($marker)
         $legacyMarker = $entries.Length -eq 1 -and [string]::Equals($entries[0], 'gemini-harness-gpt', [StringComparison]::Ordinal)
@@ -93,10 +102,13 @@ try {
     if ($Uninstall -and !$managed) {
         throw 'Cannot uninstall an unmanaged directory. The Gemini Harness GPT ownership marker is missing.'
     }
-    $scripts = Join-Path $target 'scripts'
-    $plannedFiles = if ($Uninstall) { $owned } else { $files }
-    $hasScripts = $false
-    if ($plannedFiles -like 'scripts\*') { $hasScripts = Assert-PathType $scripts $true }
+    # Publish the skill instructions after all files they reference are in place.
+    $plannedFiles = if ($Uninstall) { $owned } else { @($files -ne 'SKILL.md') + 'SKILL.md' }
+    foreach ($name in 'scripts', 'references') {
+        if ($plannedFiles -like "$name\*") {
+            [void](Assert-PathType (Join-Path $target $name) $true)
+        }
+    }
     $installedFiles = @()
     foreach ($relativePath in $plannedFiles) {
         $destination = Join-Path $target $relativePath
@@ -110,32 +122,38 @@ try {
             throw "Required source file is missing: $relativePath"
         }
     }
+    if (!$Uninstall) { [void][IO.Directory]::CreateDirectory($target) }
+    foreach ($relativePath in $plannedFiles) {
+        $destination = Join-Path $target $relativePath
+        $parent = [IO.Path]::GetDirectoryName($destination)
+        $nextOwned = $owned
+        if ($Uninstall) { $nextOwned = @($owned -ne $relativePath) }
+        elseif ($relativePath -notin $owned) {
+            $nextOwned = @($files | Where-Object { $_ -eq $relativePath -or $_ -in $owned })
+        }
+        # Claim before publication and release before deletion. A locked marker stops the file change.
+        $ownershipChanged = $nextOwned.Count -ne $owned.Count
+        if ($ownershipChanged) { Set-OwnershipManifest $marker $nextOwned }
+        try {
+            if ($Uninstall) {
+                if ($destination -in $installedFiles) { [IO.File]::Delete($destination) }
+            } else {
+                [void][IO.Directory]::CreateDirectory($parent)
+                $content = [IO.File]::OpenRead((Join-Path $source $relativePath))
+                try { Install-ManagedFile $content $destination }
+                finally { $content.Dispose() }
+            }
+        } catch {
+            if ($ownershipChanged) { Set-OwnershipManifest $marker $owned }
+            throw
+        }
+        $owned = $nextOwned
+        if ($Uninstall -and $parent -ne $target) { Remove-EmptyDirectory $parent }
+    }
     if ($Uninstall) {
-        foreach ($destination in $installedFiles) { [IO.File]::Delete($destination) }
-        if ($hasScripts) { Remove-EmptyDirectory $scripts }
-        [IO.File]::Delete($marker)
         Remove-EmptyDirectory $target
         Write-Output "Codex Partner uninstalled from $target"
     } else {
-        [void][IO.Directory]::CreateDirectory($scripts)
-        $initialCount = $owned.Count
-        $installed = $false
-        try {
-            foreach ($relativePath in $files) {
-                $content = [IO.File]::OpenRead((Join-Path $source $relativePath))
-                try { Install-ManagedFile $content (Join-Path $target $relativePath) }
-                finally { $content.Dispose() }
-                if ($relativePath -notin $owned) { $owned += $relativePath }
-            }
-            $installed = $true
-        } finally {
-            if ($owned.Count -gt $initialCount -or ($legacyMarker -and $installed)) {
-                $entries = $files | Where-Object { $_ -in $owned }
-                $manifest = ($entries -join "`r`n") + "`r`n"
-                $content = [IO.MemoryStream]::new([Text.Encoding]::ASCII.GetBytes($manifest))
-                try { Install-ManagedFile $content $marker } finally { $content.Dispose() }
-            }
-        }
         Write-Output "Codex Partner installed or updated in $target"
     }
 } catch {

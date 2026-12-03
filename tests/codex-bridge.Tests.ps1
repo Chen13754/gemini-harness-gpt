@@ -19,7 +19,7 @@ $bridgeTemp = Join-Path $testRoot 'bridge temp'
 $workingDir = Join-Path $testRoot 'working [dir]'
 $isolatedHome = Join-Path $testRoot 'test home'
 $isolatedLedger = Join-Path $isolatedHome '.gemini\codex-partner\usage.jsonl'
-$managedPaths = 'SKILL.md', 'scripts\codex-bridge.ps1', 'scripts\codex-usage.ps1'
+$managedPaths = 'SKILL.md', 'scripts\codex-bridge.ps1', 'scripts\codex-usage.ps1', 'references\operations.md'
 $runner = Join-Path $testRoot 'invoke-test.ps1'
 $mockSource = Join-Path $testRoot 'mock.cs'
 $mockExe = Join-Path $testRoot 'codex.exe'
@@ -199,12 +199,13 @@ function Invoke-InstallerCase([hashtable] $Parameters, [string] $HomeDirectory, 
     Complete-ScriptCase (Start-ScriptCase -Script $Script -Parameters $Parameters -HomeDirectory $HomeDirectory)
 }
 
-function New-LegacyInstallation([string] $target, [switch] $WithUnmanagedUsage) {
+function New-LegacyInstallation([string] $target, [switch] $WithUnmanagedUsage, [string[]] $Manifest = @('gemini-harness-gpt')) {
     [void][IO.Directory]::CreateDirectory((Join-Path $target 'scripts'))
-    foreach ($relativePath in ($managedPaths | Select-Object -First 2)) {
+    $legacyPaths = if ($Manifest[0] -eq 'gemini-harness-gpt') { 'SKILL.md', 'scripts\codex-bridge.ps1' } else { $Manifest }
+    foreach ($relativePath in $legacyPaths) {
         [IO.File]::WriteAllText((Join-Path $target $relativePath), 'legacy content', $utf8)
     }
-    [IO.File]::WriteAllText((Join-Path $target $markerName), 'gemini-harness-gpt', $utf8)
+    [IO.File]::WriteAllText((Join-Path $target $markerName), ($Manifest -join [Environment]::NewLine), $utf8)
     if ($WithUnmanagedUsage) {
         [IO.File]::WriteAllText((Join-Path $target 'scripts\codex-usage.ps1'), 'user-owned usage', $utf8)
     }
@@ -367,6 +368,39 @@ internal static class MockCodex
                 Console.WriteLine("{broken JSON");
                 Reply(prompt);
                 Emit(new { type = "item.completed", item = new { type = "command_execution", text = "tool noise" } });
+                break;
+            case "progress-then-failure":
+                Reply("partial progress");
+                Emit(new { type = "turn.failed", error = new { message = "final turn failure" } });
+                break;
+            case "failed-then-empty":
+            case "completed-then-empty":
+                Emit(new { type = "turn.started" });
+                Reply("first turn text");
+                if (mode == "failed-then-empty")
+                    Emit(new { type = "turn.failed", error = new { message = "first turn failed" } });
+                else
+                    Emit(new { type = "turn.completed" });
+                Emit(new { type = "turn.started" });
+                Emit(new { type = "turn.completed" });
+                break;
+            case "truncated-turn":
+            case "truncated-with-file":
+                Emit(new { type = "turn.started" });
+                Reply("unfinished progress");
+                if (mode == "truncated-with-file")
+                    File.WriteAllText(output, "final reply from file", Utf8);
+                break;
+            case "fatal-error":
+                Reply("partial progress");
+                File.WriteAllText(output, "partial reply file", Utf8);
+                Emit(new { type = "error", message = "fatal stream error" });
+                break;
+            case "recovered":
+                Emit(new { type = "turn.started" });
+                Emit(new { type = "error", message = "connection interrupted, retrying" });
+                Reply(prompt);
+                Emit(new { type = "turn.completed" });
                 break;
             case "error-with-usage":
             case "error":
@@ -546,6 +580,16 @@ internal static class MockCodex
         Assert-True ($run.Report.arguments -cnotcontains '-s' -and $run.Report.arguments -cnotcontains '-C') 'Found a new-session flag in resume.'
     }
 
+    Test-Case 'Worktree is rejected with ThreadId before launch in JSON and text modes' {
+        $parameters = @{ ThreadId = 'previous-thread'; Worktree = $true }
+        $message = '-Worktree cannot be used with -ThreadId'
+        Assert-InvalidBridge $parameters $message
+        $run = Invoke-BridgeCase ($parameters + @{ AsJson = $false })
+        Assert-Equal $run.ExitCode 1 'invalid resume exit code'
+        Assert-True ($run.Output.StartsWith('STATUS: error') -and $run.Output.Contains($message)) 'Missing text error for resume with Worktree.'
+        Assert-True ($null -eq $run.Report) 'Invalid resume launched the mock.'
+    }
+
     Test-Case 'Finds codex.exe on PATH' {
         $run = Invoke-BridgeCase @{} @{ CODEX_EXE_PATH = $null; PATH = $testRoot }
         [void](Read-BridgeResult $run)
@@ -693,6 +737,42 @@ internal static class MockCodex
     Test-Case 'JSONL fallback uses only the last agent message' {
         $run = Invoke-BridgeCase @{ Prompt = $text } @{ BRIDGE_TEST_MODE = 'fallback' }
         Assert-Equal (Read-BridgeResult $run).reply $text 'JSONL fallback text'
+    }
+
+    Test-Case 'Final turn.failed overrides an earlier agent message and a zero child exit' {
+        $run = Invoke-BridgeCase @{ AsJson = $false } @{ BRIDGE_TEST_MODE = 'progress-then-failure' }
+        Assert-Equal $run.ExitCode 1 'bridge exit code'
+        $lines = $run.Output.TrimEnd() -split '\r?\n'
+        Assert-Equal $lines[0] 'STATUS: error' 'text status'
+        Assert-Equal $lines[-1] 'final turn failure' 'failure message'
+        Assert-True ($lines -ccontains '--- ERROR ---' -and !$run.Output.Contains('partial progress')) 'Progress leaked into the failure envelope.'
+    }
+
+    Test-Case 'A final error event overrides a nonempty reply file and a zero child exit' {
+        $run = Invoke-BridgeCase @{} @{ BRIDGE_TEST_MODE = 'fatal-error' }
+        Assert-Equal (Read-BridgeResult $run 1).error 'fatal stream error' 'fatal error message'
+    }
+
+    Test-Case 'A completed turn recovers from an earlier error event' {
+        $run = Invoke-BridgeCase @{ Prompt = 'recovered reply' } @{ BRIDGE_TEST_MODE = 'recovered' }
+        Assert-Equal (Read-BridgeResult $run).reply 'recovered reply' 'successful final reply'
+    }
+
+    foreach ($mode in 'failed-then-empty', 'completed-then-empty') {
+        Test-Case "An empty final turn cannot reuse the first turn's agent message ($mode)" {
+            $run = Invoke-BridgeCase @{} @{ BRIDGE_TEST_MODE = $mode }
+            Assert-True ((Read-BridgeResult $run 1).error.Contains('No valid reply')) 'Expected a missing reply for the final turn.'
+        }
+    }
+
+    Test-Case 'A truncated turn with an empty reply file rejects JSONL progress' {
+        $run = Invoke-BridgeCase @{} @{ BRIDGE_TEST_MODE = 'truncated-turn' }
+        Assert-True ((Read-BridgeResult $run 1).error.Contains('ended before turn.completed')) 'Missing incomplete turn diagnostic.'
+    }
+
+    Test-Case 'A truncated JSONL stream can still return a nonempty final reply file' {
+        $run = Invoke-BridgeCase @{} @{ BRIDGE_TEST_MODE = 'truncated-with-file' }
+        Assert-Equal (Read-BridgeResult $run).reply 'final reply from file' 'final reply file content'
     }
 
     Test-Case 'Exit zero with an empty reply is a bridge error' {
@@ -1091,6 +1171,7 @@ internal static class MockCodex
         $text = Invoke-UsageCase @{ Last = 2; UsageLogPath = $queryPath }
         Assert-Equal $text.ExitCode 0 'text query exit code'
         Assert-Equal $text.Errors '' 'text query stderr'
+        Assert-True (($text.Output -split '\r?\n') -ccontains 'Calls: 2 (1 ok, 1 error, 2 with usage) | Duration: 246 ms') 'Incorrect usage count for the selected calls.'
         foreach ($part in 'Codex usage (all, all dates)', 'Input:', 'Output:', 'Total:', 'Models:', 'Projects:', 'Recent (2)', $alpha, 'Skipped invalid lines: 2') {
             Assert-True ($text.Output.Contains($part)) "Usage text missing: $part"
         }
@@ -1187,7 +1268,7 @@ internal static class MockCodex
         Assert-Equal $result.unbaselined_total_tokens 0 'unbaselined tokens'
         $run = Invoke-UsageCase $options
         Assert-Equal $run.ExitCode 0 'failure summary exit'
-        Assert-True ($run.Output.Contains(('Calls: 2 (1 ok, 1 error) | Duration: {0:N0} ms' -f $duration))) 'Missing calls or duration.'
+        Assert-True (($run.Output -split '\r?\n') -ccontains ('Calls: 2 (1 ok, 1 error, 1 with usage) | Duration: {0:N0} ms' -f $duration)) 'Missing mixed usage count or duration.'
         Assert-True ($run.Output -notmatch 'cumulative') 'Empty usage counted as cumulative.'
     }
 
@@ -1278,7 +1359,7 @@ internal static class MockCodex
         $run = Invoke-InstallerCase @{ TargetDir = $target }
         Assert-Equal $run.ExitCode 0 "install exit code ($($run.Errors))"
         Assert-True ($run.Output.Contains('installed or updated')) 'Missing installation confirmation.'
-        Assert-Equal (@(Get-ChildItem -LiteralPath $target -Recurse -Force -File).Count) 4 'installed file count'
+        Assert-Equal (@(Get-ChildItem -LiteralPath $target -Recurse -Force -File).Count) 5 'four installed files and marker'
         $marker = Join-Path $target $markerName
         Assert-True ([IO.File]::Exists($marker)) 'Missing ownership marker.'
         Assert-Equal (([IO.File]::ReadAllLines($marker)) -join '|') ($managedPaths -join '|') 'ownership manifest'
@@ -1289,7 +1370,7 @@ internal static class MockCodex
         }
         $run = Invoke-InstallerCase @{ TargetDir = $target }
         Assert-Equal $run.ExitCode 0 "update exit code ($($run.Errors))"
-        Assert-Equal (@(Get-ChildItem -LiteralPath $target -Recurse -Force -File).Count) 4 'updated file count'
+        Assert-Equal (@(Get-ChildItem -LiteralPath $target -Recurse -Force -File).Count) 5 'four updated files and marker'
         foreach ($relativePath in $managedPaths) {
             Assert-SameFile (Join-Path $target $relativePath) (Join-Path (Split-Path -Parent $skill) $relativePath)
         }
@@ -1304,6 +1385,7 @@ internal static class MockCodex
         $run = Invoke-InstallerCase @{ TargetDir = $target; Uninstall = $true }
         Assert-Equal $run.ExitCode 0 "uninstall exit code ($($run.Errors))"
         Assert-Equal ([IO.File]::ReadAllText($unrelated)) 'preserve' 'unrelated file content'
+        Assert-True (![IO.Directory]::Exists((Join-Path $target 'references'))) 'Empty references directory remained.'
         Assert-Equal (@(Get-ChildItem -LiteralPath $target -Recurse -Force -File).Count) 1 'remaining file count'
         $run = Invoke-InstallerCase @{ TargetDir = $target; Uninstall = $true }
         Assert-Equal $run.ExitCode 1 'repeated uninstall exit code'
@@ -1339,6 +1421,97 @@ internal static class MockCodex
         Assert-SameFile (Join-Path $target 'scripts\codex-usage.ps1') $usageScript
     }
 
+    foreach ($count in 2, 3) {
+        Test-Case "Legacy $count-file manifest upgrades to four managed files without Force" {
+            $target = Join-Path $testRoot "legacy $count-file upgrade"
+            New-LegacyInstallation $target -Manifest $managedPaths[0..($count - 1)]
+            $run = Invoke-InstallerCase @{ TargetDir = $target }
+            Assert-Equal $run.ExitCode 0 "legacy upgrade exit code ($($run.Errors))"
+            Assert-Equal (([IO.File]::ReadAllLines((Join-Path $target $markerName))) -join '|') ($managedPaths -join '|') 'upgraded manifest'
+            foreach ($relativePath in $managedPaths) {
+                Assert-SameFile (Join-Path $target $relativePath) (Join-Path (Split-Path -Parent $skill) $relativePath)
+            }
+        }
+    }
+
+    foreach ($retry in 'install', 'uninstall') {
+        Test-Case "A locked three-file manifest prevents publishing operations.md and permits $retry after unlock" {
+            $target = Join-Path $testRoot "locked marker before $retry"
+            $marker = Join-Path $target $markerName
+            $operations = Join-Path $target 'references\operations.md'
+            $legacyPaths = $managedPaths[0..2]
+            New-LegacyInstallation $target -Manifest $legacyPaths
+            # Allow reading the old manifest but deny the rename needed to replace it.
+            $lock = [IO.File]::Open($marker, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+            try {
+                $run = Invoke-InstallerCase @{ TargetDir = $target }
+                Assert-Equal $run.ExitCode 1 'upgrade exit code with locked marker'
+            } finally { $lock.Dispose() }
+            Assert-Equal (([IO.File]::ReadAllLines($marker)) -join '|') ($legacyPaths -join '|') 'manifest after failed upgrade'
+            Assert-True (![IO.File]::Exists($operations)) 'Failed upgrade published an unclaimed reference.'
+            Assert-Equal ([IO.File]::ReadAllText((Join-Path $target 'SKILL.md'))) 'legacy content' 'entry point after failed upgrade'
+            if ($retry -eq 'install') {
+                $run = Invoke-InstallerCase @{ TargetDir = $target }
+                Assert-Equal $run.ExitCode 0 "ordinary retry exit code ($($run.Errors))"
+                Assert-SameFile $operations (Join-Path (Split-Path -Parent $skill) 'references\operations.md')
+                Assert-Equal (([IO.File]::ReadAllLines($marker)) -join '|') ($managedPaths -join '|') 'manifest after retry'
+            }
+            $run = Invoke-InstallerCase @{ TargetDir = $target; Uninstall = $true }
+            Assert-Equal $run.ExitCode 0 "uninstall exit code ($($run.Errors))"
+            Assert-True (![IO.Directory]::Exists($target)) 'Uninstall left installation content behind.'
+        }
+    }
+
+    Test-Case 'Interrupted uninstall releases deleted paths and a retry preserves a recreated file' {
+        $target = Join-Path $testRoot 'interrupted uninstall'
+        $marker = Join-Path $target $markerName
+        $recreated = Join-Path $target 'scripts\codex-bridge.ps1'
+        $blocked = Join-Path $target 'scripts\codex-usage.ps1'
+        $run = Invoke-InstallerCase @{ TargetDir = $target }
+        Assert-Equal $run.ExitCode 0 "install exit code ($($run.Errors))"
+        $lock = [IO.File]::Open($blocked, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        try {
+            $run = Invoke-InstallerCase @{ TargetDir = $target; Uninstall = $true }
+            Assert-Equal $run.ExitCode 1 'interrupted uninstall exit code'
+        } finally { $lock.Dispose() }
+        Assert-True (![IO.File]::Exists($recreated)) 'First script was not deleted before the interruption.'
+        Assert-SameFile $blocked $usageScript
+        Assert-Equal (([IO.File]::ReadAllLines($marker)) -join '|') ($managedPaths[2..3] -join '|') 'remaining owned files'
+        [IO.File]::WriteAllText($recreated, 'recreated by user', $utf8)
+        $run = Invoke-InstallerCase @{ TargetDir = $target; Uninstall = $true }
+        Assert-Equal $run.ExitCode 0 "uninstall retry exit code ($($run.Errors))"
+        Assert-Equal ([IO.File]::ReadAllText($recreated)) 'recreated by user' 'user content after retry'
+        Assert-Equal @(Get-ChildItem -LiteralPath $target -Recurse -Force -File).Count 1 'only the recreated file remains'
+    }
+
+    Test-Case 'Upgrading requires Force to adopt unmanaged operations.md and preserves neighboring references on uninstall' {
+        $target = Join-Path $testRoot 'unmanaged reference upgrade'
+        $legacyPaths = $managedPaths[0..2]
+        New-LegacyInstallation $target -Manifest $legacyPaths
+        [void][IO.Directory]::CreateDirectory((Join-Path $target 'references'))
+        $operations = Join-Path $target 'references\operations.md'
+        $neighbor = Join-Path $target 'references\notes.md'
+        [IO.File]::WriteAllText($operations, 'user-owned operations', $utf8)
+        [IO.File]::WriteAllText($neighbor, 'keep these notes', $utf8)
+        $marker = Join-Path $target $markerName
+        $run = Invoke-InstallerCase @{ TargetDir = $target }
+        Assert-Equal $run.ExitCode 1 'unmanaged reference exit code'
+        Assert-True ($run.Errors.Contains('references\operations.md') -and $run.Errors.Contains('-Force')) 'Missing reference conflict or Force hint.'
+        Assert-Equal ([IO.File]::ReadAllText($operations)) 'user-owned operations' 'unmanaged reference content'
+        Assert-Equal (([IO.File]::ReadAllLines($marker)) -join '|') ($legacyPaths -join '|') 'manifest after refused upgrade'
+        foreach ($relativePath in $legacyPaths) {
+            Assert-Equal ([IO.File]::ReadAllText((Join-Path $target $relativePath))) 'legacy content' 'file after refused upgrade'
+        }
+        $run = Invoke-InstallerCase @{ TargetDir = $target; Force = $true }
+        Assert-Equal $run.ExitCode 0 "forced reference upgrade exit code ($($run.Errors))"
+        Assert-SameFile $operations (Join-Path (Split-Path -Parent $skill) 'references\operations.md')
+        Assert-Equal (([IO.File]::ReadAllLines($marker)) -join '|') ($managedPaths -join '|') 'adopted reference manifest'
+        $run = Invoke-InstallerCase @{ TargetDir = $target; Uninstall = $true }
+        Assert-Equal $run.ExitCode 0 'uninstall after adoption exit code'
+        Assert-Equal ([IO.File]::ReadAllText($neighbor)) 'keep these notes' 'unrelated reference content'
+        Assert-Equal @(Get-ChildItem -LiteralPath $target -Recurse -Force -File).Count 1 'only unrelated reference remains'
+    }
+
     Test-Case 'Legacy uninstall deletes only its two managed files and preserves unmanaged usage' {
         $target = Join-Path $testRoot 'legacy uninstall'
         New-LegacyInstallation $target -WithUnmanagedUsage
@@ -1348,7 +1521,7 @@ internal static class MockCodex
         Assert-Equal ([IO.File]::ReadAllText((Join-Path $target 'scripts\codex-usage.ps1'))) 'user-owned usage' 'unmanaged usage remains intact'
     }
 
-    Test-Case 'Installer rejects ownership entries outside its file allowlist' {
+    Test-Case 'Installer rejects invalid and duplicate ownership entries' {
         $target = Join-Path $testRoot 'invalid ownership list'
         $external = Join-Path $testRoot 'outside-ownership.jsonl'
         New-LegacyInstallation $target
@@ -1356,7 +1529,7 @@ internal static class MockCodex
         $lookalike = 'scripts\codex-' + [char]0x00AD + 'usage.ps1'
         $lookalikePath = Join-Path $target $lookalike
         [IO.File]::WriteAllText($lookalikePath, 'also preserve', $utf8)
-        foreach ($entry in '..\outside-ownership.jsonl', $lookalike) {
+        foreach ($entry in '..\outside-ownership.jsonl', $lookalike, 'skill.MD') {
             [IO.File]::WriteAllLines((Join-Path $target $markerName), @('SKILL.md', $entry), $utf8)
             $run = Invoke-InstallerCase @{ TargetDir = $target; Uninstall = $true }
             Assert-Equal $run.ExitCode 1 'invalid ownership list exit code'
@@ -1367,27 +1540,32 @@ internal static class MockCodex
         Assert-Equal ([IO.File]::ReadAllText((Join-Path $target 'SKILL.md'))) 'legacy content' 'preflight leaves owned files intact'
     }
 
-    Test-Case 'Partial installation only claims files it successfully replaced' {
+    Test-Case 'A blocked reference leaves the old SKILL.md intact and only installed scripts are claimed' {
         $target = Join-Path $testRoot 'partial install'
-        [void][IO.Directory]::CreateDirectory((Join-Path $target 'scripts'))
-        $blocked = Join-Path $target 'scripts\codex-bridge.ps1'
+        [void][IO.Directory]::CreateDirectory((Join-Path $target 'references'))
+        $entryPoint = Join-Path $target 'SKILL.md'
+        [IO.File]::WriteAllText($entryPoint, 'older skill', $utf8)
+        $blocked = Join-Path $target 'references\operations.md'
         [IO.File]::WriteAllText($blocked, 'protected during failed install', $utf8)
         $lock = [IO.File]::Open($blocked, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
         try {
             $run = Invoke-InstallerCase @{ TargetDir = $target; Force = $true }
             Assert-Equal $run.ExitCode 1 'partial install exit code'
         } finally { $lock.Dispose() }
-        Assert-SameFile (Join-Path $target 'SKILL.md') $skill
-        Assert-Equal (([IO.File]::ReadAllLines((Join-Path $target $markerName))) -join '|') 'SKILL.md' 'partial ownership manifest'
+        Assert-Equal ([IO.File]::ReadAllText($entryPoint)) 'older skill' 'entry point after failed install'
+        Assert-Equal (([IO.File]::ReadAllLines((Join-Path $target $markerName))) -join '|') 'scripts\codex-bridge.ps1|scripts\codex-usage.ps1' 'partial ownership manifest'
         $run = Invoke-InstallerCase @{ TargetDir = $target; Uninstall = $true }
         Assert-Equal $run.ExitCode 0 'partial uninstall exit code'
         Assert-Equal ([IO.File]::ReadAllText($blocked)) 'protected during failed install' 'unclaimed file after uninstall'
+        Assert-Equal ([IO.File]::ReadAllText($entryPoint)) 'older skill' 'unclaimed entry point after uninstall'
+        Assert-True (![IO.Directory]::Exists((Join-Path $target 'scripts'))) 'Partially installed scripts remained.'
     }
 
     Test-Case 'Unmanaged installations require Force and unmanaged uninstall preserves files and directories' {
         $target = Join-Path $testRoot 'unmanaged target'
         $scripts = Join-Path $target 'scripts'
         [void][IO.Directory]::CreateDirectory($scripts)
+        [void][IO.Directory]::CreateDirectory((Join-Path $target 'references'))
         foreach ($relativePath in $managedPaths) {
             $existing = Join-Path $target $relativePath
             [IO.File]::WriteAllText($existing, 'unmanaged content', $utf8)
@@ -1409,6 +1587,7 @@ internal static class MockCodex
     Test-Case 'Force takes ownership without changing a hard-linked backing file' {
         $target = Join-Path $testRoot 'forced target'
         [void][IO.Directory]::CreateDirectory((Join-Path $target 'scripts'))
+        [void][IO.Directory]::CreateDirectory((Join-Path $target 'references'))
         $backings = @{}
         foreach ($relativePath in $managedPaths) {
             $backing = Join-Path $testRoot ('backing-' + [IO.Path]::GetFileName($relativePath))
@@ -1438,9 +1617,9 @@ internal static class MockCodex
         $target = Join-Path $fakeHome '.gemini\config\skills\codex-partner'
         $run = Invoke-InstallerCase @{} $fakeHome
         Assert-Equal $run.ExitCode 0 "default install exit code ($($run.Errors))"
-        Assert-SameFile (Join-Path $target 'SKILL.md') $skill
-        Assert-SameFile (Join-Path $target 'scripts\codex-bridge.ps1') $bridge
-        Assert-SameFile (Join-Path $target 'scripts\codex-usage.ps1') $usageScript
+        foreach ($relativePath in $managedPaths) {
+            Assert-SameFile (Join-Path $target $relativePath) (Join-Path (Split-Path -Parent $skill) $relativePath)
+        }
         $run = Invoke-InstallerCase @{ Uninstall = $true } $fakeHome
         Assert-Equal $run.ExitCode 0 "default uninstall exit code ($($run.Errors))"
         Assert-True (![IO.Directory]::Exists($target)) 'Default installation directory remained.'
@@ -1510,6 +1689,40 @@ internal static class MockCodex
             Assert-SameFile (Join-Path $target 'SKILL.md') $skill
             Assert-True ([IO.File]::Exists((Join-Path $target $markerName))) 'Ownership marker was removed.'
         } finally { [IO.Directory]::Delete($link, $false) }
+    }
+
+    Test-Case 'Install and uninstall reject a file or junction in place of the references directory' {
+        $target = Join-Path $testRoot 'guarded references'
+        $run = Invoke-InstallerCase @{ TargetDir = $target }
+        Assert-Equal $run.ExitCode 0 'initial install exit code'
+        $references = Join-Path $target 'references'
+        [IO.File]::Delete((Join-Path $references 'operations.md'))
+        [IO.Directory]::Delete($references, $false)
+        $backing = Join-Path $testRoot 'reference junction backing'
+        [void][IO.Directory]::CreateDirectory($backing)
+        $sentinel = Join-Path $backing 'operations.md'
+        [IO.File]::WriteAllText($sentinel, 'keep external reference', $utf8)
+        foreach ($kind in 'file', 'junction') {
+            if ($kind -eq 'file') {
+                [IO.File]::WriteAllText($references, 'user file', $utf8)
+                $expectedError = 'Unexpected filesystem item type'
+            } else {
+                [void](New-Item -ItemType Junction -Path $references -Target $backing)
+                $expectedError = 'reparse point'
+            }
+            try {
+                foreach ($uninstall in $false, $true) {
+                    $run = Invoke-InstallerCase @{ TargetDir = $target; Force = $true; Uninstall = $uninstall }
+                    Assert-Equal $run.ExitCode 1 "$kind operation exit code"
+                    Assert-True ($run.Errors.Contains($expectedError)) "Missing $kind rejection."
+                    Assert-SameFile (Join-Path $target 'scripts\codex-bridge.ps1') $bridge
+                }
+            } finally {
+                if ($kind -eq 'file') { [IO.File]::Delete($references) }
+                else { [IO.Directory]::Delete($references, $false) }
+            }
+        }
+        Assert-Equal ([IO.File]::ReadAllText($sentinel)) 'keep external reference' 'junction backing content'
     }
 
     Test-Case 'Missing source files are detected before writes' {

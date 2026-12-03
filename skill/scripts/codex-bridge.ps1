@@ -21,7 +21,7 @@ $ProgressPreference = 'SilentlyContinue'
 $utf8 = [Text.UTF8Encoding]::new($false, $true)
 $newline = [Environment]::NewLine
 $consoleLock = [string]::Intern('codex-bridge.console-encoding')
-$effortLevels = 'low', 'medium', 'high', 'xhigh'
+$effortLevels = 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'
 
 function Resolve-CodexExe([string] $path, [string] $option) {
     try {
@@ -390,7 +390,7 @@ try {
         throw 'Use -Tier sol or astra.'
     }
     if ($PSBoundParameters.ContainsKey('ReasoningEffort') -and $ReasoningEffort -notin $effortLevels) {
-        throw 'Use -ReasoningEffort low, medium, high, or xhigh.'
+        throw "Use -ReasoningEffort with one of: $($effortLevels -join ', ')."
     }
     $modelOption = $null
     if ($PSBoundParameters.ContainsKey('Model')) {
@@ -409,7 +409,7 @@ try {
             $defaultEffort = $env:CODEX_PARTNER_DEFAULT_EFFORT
             if ($null -eq $defaultEffort) { $defaultEffort = 'xhigh' }
             if ($defaultEffort -notin $effortLevels) {
-                throw 'CODEX_PARTNER_DEFAULT_EFFORT must be low, medium, high, or xhigh.'
+                throw "CODEX_PARTNER_DEFAULT_EFFORT must be one of: $($effortLevels -join ', ')."
             }
             $ReasoningEffort = $defaultEffort
         }

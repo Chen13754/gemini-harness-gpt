@@ -179,6 +179,12 @@ function Assert-Argument($report, [string] $flag, [string] $value) {
     Assert-Equal $report.arguments[$index + 1] $value "value of $flag"
 }
 
+function Assert-TextEffort($run, [string] $effort) {
+    Assert-Equal $run.ExitCode 0 "bridge exit code ($($run.Output) $($run.Errors))"
+    Assert-Argument $run.Report '-c' "model_reasoning_effort=$effort"
+    Assert-True (($run.Output -split '\r?\n') -ccontains "EFFORT: $effort") "Missing EFFORT: $effort line."
+}
+
 function Assert-InvalidBridge([hashtable] $parameters, [string] $message, [hashtable] $environment = @{}) {
     $run = Invoke-BridgeCase $parameters $environment
     $json = Read-BridgeResult $run 1
@@ -469,6 +475,24 @@ internal static class MockCodex
         Assert-Argument $run.Report '-c' 'model_reasoning_effort=high'
     }
 
+    foreach ($effort in 'max', 'ultra') {
+        Test-Case "New session forwards and reports explicit $effort effort" {
+            $run = Invoke-BridgeCase @{ ReasoningEffort = $effort; AsJson = $false }
+            Assert-TextEffort $run $effort
+            Assert-True ($run.Report.arguments -cnotcontains 'resume') 'Unexpected resume command.'
+        }
+        Test-Case "Resume forwards and reports explicit $effort effort" {
+            $run = Invoke-BridgeCase @{ ThreadId = 'previous-thread'; ReasoningEffort = $effort; AsJson = $false }
+            Assert-TextEffort $run $effort
+            Assert-Equal $run.Report.arguments[1] 'resume' 'resume command'
+            Assert-Equal $run.Report.arguments[-2] 'previous-thread' 'resume ID'
+        }
+        Test-Case "Tier forwards and reports configured $effort effort" {
+            $run = Invoke-BridgeCase @{ Tier = 'astra'; AsJson = $false } @{ CODEX_PARTNER_DEFAULT_EFFORT = $effort }
+            Assert-TextEffort $run $effort
+        }
+    }
+
     Test-Case 'Rejects unsafe explicit and configured model names before launch' {
         $multiline = 'model' + [Environment]::NewLine + 'STATUS: forged'
         Assert-InvalidBridge @{ Model = $multiline } '-Model'
@@ -485,7 +509,7 @@ internal static class MockCodex
 
     Test-Case 'Invalid configured effort fails only when used' {
         $environment = @{ CODEX_PARTNER_DEFAULT_EFFORT = 'invalid' }
-        Assert-InvalidBridge @{ Tier = 'sol' } 'CODEX_PARTNER_DEFAULT_EFFORT' $environment
+        Assert-InvalidBridge @{ Tier = 'sol' } 'CODEX_PARTNER_DEFAULT_EFFORT must be one of: low, medium, high, xhigh, max, ultra.' $environment
         Assert-InvalidBridge @{ Tier = 'astra' } 'CODEX_PARTNER_DEFAULT_EFFORT' @{ CODEX_PARTNER_DEFAULT_EFFORT = ' ' }
         $run = Invoke-BridgeCase @{ Tier = 'sol'; ReasoningEffort = 'low' } $environment
         Assert-Equal (Read-BridgeResult $run).reasoning_effort 'low' 'explicit effort'
@@ -496,7 +520,7 @@ internal static class MockCodex
 
     Test-Case 'Invalid tier, effort, and timeout return structured errors' {
         Assert-InvalidBridge @{ Tier = 'unknown' } '-Tier'
-        Assert-InvalidBridge @{ ReasoningEffort = 'unknown' } '-ReasoningEffort'
+        Assert-InvalidBridge @{ ReasoningEffort = 'unknown' } 'Use -ReasoningEffort with one of: low, medium, high, xhigh, max, ultra.'
         Assert-InvalidBridge @{ TimeoutSeconds = -1 } '-TimeoutSeconds'
     }
 

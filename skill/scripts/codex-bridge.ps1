@@ -13,7 +13,8 @@ param(
     [string] $ReasoningEffort,
     [int] $TimeoutSeconds = 0,
     [string] $UsageLogPath,
-    [switch] $NoUsageLog
+    [switch] $NoUsageLog,
+    [switch] $NoPreamble
 )
 
 $ErrorActionPreference = 'Stop'
@@ -449,6 +450,20 @@ try {
         if ($Prompt.StartsWith([string][char]0xFEFF, [StringComparison]::Ordinal)) { $Prompt = $Prompt.Substring(1) }
     }
     if ([string]::IsNullOrWhiteSpace($Prompt)) { throw 'Supply a non-empty -Prompt, -PromptFile, or UTF-8 pipeline input.' }
+    if (!$ThreadId -and !$NoPreamble) {
+        $preamble = @(
+            '[Collaboration defaults - follow unless the prompt below explicitly overrides them]'
+            '- Reply in English (you may read non-English files and quote exact source text when needed).'
+            if ($Sandbox -eq 'workspace-write') {
+                '- Report concrete findings, changes, verification, and any open decisions or genuine blockers rather than speculative caveats.'
+                '- Do not edit narrative or steering docs (README, AGENTS.md/GEMINI.md, design docs, experiment conclusions, or Chinese docs) unless explicitly asked; return verified facts and metrics instead.'
+                '- Stop only for a genuine blocker that makes the goal impossible or unsafe; otherwise adapt within scope and finish until checks pass.'
+            } else {
+                '- Report concrete findings, verification, and any open decisions or genuine blockers rather than speculative caveats.'
+            }
+        ) -join $newline
+        $Prompt = $preamble + $newline + $newline + $Prompt
+    }
     $promptBytes = $utf8.GetBytes($Prompt)
     $directory = Get-Item -LiteralPath $WorkDir
     if ($directory -isnot [IO.DirectoryInfo]) { throw "-WorkDir must be a filesystem directory: $WorkDir" }
@@ -632,7 +647,13 @@ try {
                         $turnInProgress = $false
                         $reply = ''
                     }
-                    $detail = Get-BriefError @($event.error.message, $event.message)
+                    $errorProperty = $event.PSObject.Properties['error']
+                    $detail = Get-BriefError @(
+                        if ($errorProperty -and $null -ne $errorProperty.Value -and $errorProperty.Value.PSObject.Properties['message']) {
+                            $errorProperty.Value.message
+                        }
+                        if ($event.PSObject.Properties['message']) { $event.message }
+                    )
                     if ($detail) { $eventError = $detail }
                     elseif (!$eventError) { $eventError = "codex.exe reported $($event.type)." }
                 }

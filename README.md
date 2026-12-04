@@ -2,48 +2,49 @@
 
 **English** | [简体中文](./README.zh-CN.md)
 
-**Gemini Harness GPT** is a lightweight, zero-dependency Antigravity global skill + Windows PowerShell bridge that lets **Gemini act as your upper-level conversational window, narrative doc owner, and router** while delegating heavy engineering, deep research, and independent code auditing to **OpenAI Codex (GPT)** — without switching windows or copy-pasting between agents.
+**Gemini Harness GPT** is a lightweight, zero-dependency Antigravity global skill + Windows PowerShell bridge that lets **Gemini act as your conversational window, coordinator, and narrative doc owner** while delegating heavy engineering, research verification, debugging, and independent code reviews to **OpenAI Codex (GPT)** — without switching windows or copy-pasting between agents.
 
 ---
 
 ## Why This Architecture?
 
-Most multi-agent templates assume a single smart planner micromanaging weak, cheap workers. Real-world daily workflows often look different:
+Most multi-agent setups assume one strong planner micromanaging weak workers. Daily engineering often works better the other way around:
 
-- **Gemini** excels at broad ideation, clear framing, and natural human-facing writing — keeping both your conversation and your project docs free of dense machine jargon.
-- **OpenAI Codex (GPT)** excels at deep codebase navigation, autonomous engineering, debugging, testing, and rigorous auditing — and many users have generous Codex capacity alongside a tighter Gemini budget.
+- **Gemini** excels at clear communication, crisp framing, and natural human-facing writing — keeping both your conversation and your project docs free of dense machine jargon (and ready to brainstorm whenever you ask).
+- **OpenAI Codex (GPT)** excels at autonomous codebase navigation, implementation, debugging, testing, and thorough auditing — and many users have generous Codex capacity alongside a tighter Gemini budget.
 
-**Gemini Harness GPT** pairs their strengths into a **Triangular ("One Window, Dual Core") Architecture**:
+**Gemini Harness GPT** combines their strengths into a **Triangular ("One Window, Dual Core") Architecture**:
 
 ```mermaid
 flowchart TD
-    U["User (Single Chat Window)"] <--> G["Gemini in Antigravity\nIdeation · Narrative Docs · Routing"]
-    G -->|"4-Part Handoff Brief\n(via codex-bridge.ps1)"| A["Codex Tier: astra (xhigh)\nCoding (Rich default) · Research · Hard Bugs · Audits"]
-    G -->|"4-Part Handoff Brief\n(via codex-bridge.ps1)"| S["Codex Tier: sol (xhigh)\nEnv Setup · Read-Only Git · Checks (+ Routine Code in Saver)"]
-    A -.->|"Milestone Complete -> Fresh Isolated Read-Only Session"| A2["Fresh Read-Only astra\nIndependent Audit"]
+    U["User (Single Chat Window)"] <--> G["Gemini in Antigravity\nCommunication · Coordination · Narrative Docs"]
+    G -->|"Task Brief + Auto Preamble\n(via codex-bridge.ps1)"| A["Codex Tier: astra (xhigh)\nCoding (Rich default) · Research · Hard Bugs · Reviews"]
+    G -->|"Task Brief + Auto Preamble\n(via codex-bridge.ps1)"| S["Codex Tier: sol (xhigh)\nEnv Setup · Read-Only Git · Checks (+ Routine Code in Saver)"]
+    A -.->|"Milestone Complete -> Fresh Isolated Read-Only Session"| A2["Fresh Read-Only astra\nIndependent Review"]
     S -.->|"Milestone Complete / Escalation"| A
     S -->|"Full Final Reply + THREAD_ID"| G
     A -->|"Full Final Reply + THREAD_ID"| G
-    A2 -->|"Audit Findings"| G
+    A2 -->|"Filtered Findings -> Resume Writer for Fixes"| G
 ```
 
 ### Key Features
 
-- **On-Demand Global Skill with Progressive Disclosure**: Inactive by default (near-zero context overhead). Saying *"Enable Codex partner"* / *"开启 Codex 协作"* activates the concise `SKILL.md` handbook for the conversation, while low-frequency flags, worktree delivery steps, and troubleshooting stay tucked inside `references/operations.md` until needed. You can also ask for a one-off Codex task or a token-usage check without switching the whole session.
-- **Narrative Docs Stay in Gemini's Voice**: Gemini writes human-facing and cross-session documents (`README.md`, `AGENTS.md`/`GEMINI.md`, design docs, experiment summaries) using Codex's verified facts, metrics, and code-adjacent comments/schemas — preventing Codex shorthand from drifting future conversations.
-- **3-Layer Task Routing + Two Quota Modes (Rich vs. Saver)**: Work is routed by **ambiguity** and **subtle-bug risk** (not line count):
+- **On-Demand Global Skill with Progressive Disclosure**: Inactive by default (near-zero context overhead). Saying *"Enable Codex collaboration"* / *"开启 Codex 协作"* activates the compact `SKILL.md` handbook for the conversation, while full script flags, worktree delivery steps, and troubleshooting stay in `references/operations.md` until needed. One-off Codex tasks and token-usage lookups run without taking over the session.
+- **Clear Document Ownership**: Gemini owns narrative and steering docs (`README.md`, `AGENTS.md`/`GEMINI.md`, design docs, experiment conclusions, and all Chinese docs) using verified facts from Codex. Codex owns code, comments/docstrings, tests, schemas, raw metric tables, and structured English working logs/checklists when requested.
+- **3-Layer Task Routing + Rich / Saver Modes**: Work is routed by **ambiguity** and **subtle-bug risk** (not line count):
   - **L1 Mechanical** (always `sol`): repo recon, boilerplate/bulk renames, workspace setup, read-only Git checks, file ops, running tests/lint/scans, doc-vs-code checks, raw data/metric exports.
-  - **L2 Standard Engineering** (`astra` in **Rich mode [default]**; `sol` in **Saver mode**): routine feature modules, standard refactors, module unit tests, applying explicit fix lists.
-  - **L3 High-Ambiguity / Subtle-Risk** (always `astra`): research design & feasibility, data/metric methodology, tricky root-cause bugs, core algorithms/concurrency/security, and isolated milestone audits.
-- **Flexible Design Modes (Strong vs. Light Gemini)**: On first activation in collaboration mode, Gemini briefly states the active modes, models, and effort so you can override anytime:
-  - **Strong-Gemini mode (default)**: For high-stakes architecture or research plans, Gemini co-designs the direction with you first, then asks `astra` to stress-test for fatal flaws, grouping feedback naturally by impact (*must-fix blockers*, *worthwhile improvements*, and *conservative preferences to skip*).
-  - **Light-Gemini mode (switchable in chat)**: Ideal when pairing a lighter/faster Gemini model with `astra` — Gemini organizes your intent and translates clearly while `astra` leads design with **two contrasting options (ambitious/clean vs. minimal/pragmatic)** and explicit trade-offs.
-- **Clean Streaming Bridge (`codex-bridge.ps1`)**:
+  - **L2 Standard Engineering** (`astra` in **Rich mode [default]**; `sol` in **Saver mode**): routine features, standard refactors, module unit tests, applying explicit fix lists.
+  - **L3 High-Ambiguity / Subtle-Risk** (always `astra`): research design & feasibility, data/metric methodology, tricky root-cause bugs, core algorithms/concurrency/security, and independent milestone reviews.
+- **Default Mode vs. Light-Gemini Mode**: On activation, Gemini states the active mode, models, and effort in one short line so you can override anytime:
+  - **Default mode**: Gemini focuses on coordination, clear translation, narrative docs, and filtering conservative review preferences by real impact — without forcing unsolicited brainstorming unless you ask for options.
+  - **Light-Gemini mode (switchable in chat)**: Ideal when pairing a lighter/faster Gemini model with `astra` — Gemini organizes intent and translates faithfully while `astra` leads design with **two contrasting options (ambitious/clean vs. minimal/pragmatic)** and unfiltered audit findings.
+- **Streaming Bridge with Automatic New-Session Preamble (`codex-bridge.ps1`)**:
   - Auto-discovers `codex.exe` (including Microsoft Store / WindowsApps desktop installations across auto-updates) as well as npm `codex.cmd` shims, with no hardcoded paths.
-  - Streams and parses `codex exec --json` internally so noisy tool-call logs never bloat Gemini's context — returning `STATUS`, `THREAD_ID`, `MODEL`, `EFFORT`, `EXIT_CODE`, and Codex's **full final reply** (with bounded diagnostics on errors) so Codex never has to compress prose into cryptic shorthand.
-  - Handles Windows PowerShell 5.1 non-TTY stdin EOF, UTF-8 / CJK quoting, explicit `THREAD_ID` resumption, mid-thread model/effort switching, `-TimeoutSeconds` process-tree cleanup, and concurrent runs cleanly.
-  - **Silent Local Token Ledger (queried via `codex-usage.ps1`)**: `codex-bridge.ps1` silently logs one compact metadata record per run to `$HOME\.gemini\codex-partner\usage.jsonl` with zero context overhead. Ask *"How many Codex tokens did we use today?"* or run `codex-usage.ps1` directly whenever you want a summary.
-- **Independent Milestone Audits & Safe Parallelism**: Substantive milestones get one fresh read-only `astra` audit (isolated context to avoid confirmation bias). Read-only calls run freely in parallel, and concurrent writers in the same Git repo isolate cleanly via `--worktree`.
+  - Automatically prepends a short, sandbox-aware English preamble on **new** sessions (`read-only` vs. `workspace-write`) so rules like English replies, concrete reporting without speculative caveats, narrative-doc protection, and stopping only on genuine blockers are applied consistently on every new session even in long chats (opt out with `-NoPreamble`; never injected on `-ThreadId` resume).
+  - Streams and parses `codex exec --json` internally so noisy tool logs never bloat Gemini's context — returning `STATUS`, `THREAD_ID`, `MODEL`, `EFFORT`, `EXIT_CODE`, and Codex's **full final reply** (with bounded diagnostics on errors).
+  - Handles Windows PowerShell 5.1 non-TTY stdin EOF, UTF-8 / CJK quoting, explicit `THREAD_ID` resumption, mid-thread model/effort switching, unlimited default runtime with optional `-TimeoutSeconds` process-tree cleanup, and concurrent runs cleanly.
+  - **Silent Local Token Ledger (`codex-usage.ps1`)**: `codex-bridge.ps1` silently logs one compact metadata record per run to `$HOME\.gemini\codex-partner\usage.jsonl` with zero context overhead. Ask *"How many Codex tokens did we use today?"* or run `codex-usage.ps1` directly whenever you want a summary.
+- **Trust-First Acceptance, Independent Reviews & Safe Parallelism**: Gemini checks Codex's report against the brief's done criteria rather than micromanaging diffs; substantive milestones get one fresh read-only `astra` review whose findings are grouped by real impact (*must-fix blockers*, *worthwhile improvements*, *conservative preferences to skip*) before accepted fixes return to the original writer thread. Read-only calls run freely in parallel, and concurrent writers in one Git repo isolate via `--worktree`.
 
 ---
 
@@ -94,7 +95,7 @@ Out of the box, the two semantic tiers map to:
 
 | Tier (`-Tier`) | Default Model | Default Effort | Rich Mode (Default) | Saver Mode (Quota-Tight) |
 | :--- | :--- | :--- | :--- | :--- |
-| `astra` | `gpt-6.2-astra` | `xhigh` | **L2 + L3**: Standard engineering, module tests, audit fixes, research, data/metrics, subtle/hard bugs, isolated audits | **L3 only**: High-ambiguity or subtle-risk work (research, data/metrics, core algorithms/concurrency/security, hard bugs, isolated audits) |
+| `astra` | `gpt-6.2-astra` | `xhigh` | **L2 + L3**: Standard engineering, module tests, audit fixes, research, data/metrics, subtle/hard bugs, isolated reviews | **L3 only**: High-ambiguity or subtle-risk work (research, data/metrics, core algorithms/concurrency/security, hard bugs, isolated reviews) |
 | `sol` | `gpt-6.2-sol` | `xhigh` | **L1 only**: Repo recon, boilerplate/bulk renames, workspace setup, read-only Git checks, file ops, checks/scans, raw data exports | **L1 + L2**: All L1 mechanical work **plus** routine features, standard refactors, module tests, and explicit fix lists |
 
 You can customize modes and models in **three ways**:
@@ -125,10 +126,12 @@ gemini-harness-gpt/
 ├── README.zh-CN.md                # Simplified Chinese documentation
 ├── LICENSE                        # MIT License
 ├── install.ps1                    # One-command installer / updater / uninstaller
+├── docs/
+│   └── design-decisions.zh-CN.md  # Maintainer design rationale & skill upkeep notes (not installed)
 ├── skill/
 │   ├── SKILL.md                   # Concise Antigravity global skill handbook
 │   ├── references/
-│   │   └── operations.md          # On-demand flags, worktree wrap-up, and troubleshooting
+│   │   └── operations.md          # On-demand flags, preamble details, worktree wrap-up, and troubleshooting
 │   └── scripts/
 │       ├── codex-bridge.ps1       # Windows PowerShell 5.1+ streaming Codex bridge
 │       └── codex-usage.ps1        # On-demand local token usage summary script
@@ -140,7 +143,7 @@ gemini-harness-gpt/
 
 ## Running Offline Tests
 
-The repository includes an offline mock test suite covering syntax, CLI argument construction, UTF-8 / CJK stdin piping, streaming JSONL parsing, error handling, concurrency safety, timeouts, usage summaries, and installer behavior without calling live OpenAI endpoints. Automated test coverage runs under **Windows PowerShell 5.1** against mock CLI binaries (including argument-forwarding checks for `--worktree`):
+The repository includes an offline mock test suite covering syntax, CLI argument construction, automatic sandbox-aware preambles (`-NoPreamble` and resume opt-out), UTF-8 / CJK stdin piping, streaming JSONL parsing, error handling, concurrency safety, timeouts, usage summaries, and installer behavior without calling live OpenAI endpoints. Automated test coverage runs under **Windows PowerShell 5.1** against mock CLI binaries (including argument-forwarding checks for `--worktree`):
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\codex-bridge.Tests.ps1

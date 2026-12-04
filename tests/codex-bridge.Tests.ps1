@@ -67,7 +67,8 @@ function Start-ScriptCase {
         [string] $HomeDirectory = $isolatedHome,
         [switch] $TrackUsage,
         [string] $DirectFileArguments,
-        [switch] $KeepStdinOpen
+        [switch] $KeepStdinOpen,
+        [switch] $StrictMode
     )
 
     if (!$HomeDirectory) { $HomeDirectory = $isolatedHome }
@@ -90,6 +91,7 @@ function Start-ScriptCase {
             Parameters = $Parameters
             Pipeline = $Pipeline
             HomeDirectory = $HomeDirectory
+            StrictMode = [bool]$StrictMode
         }
         $start.Arguments = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $runner + '"'
     }
@@ -149,11 +151,11 @@ function Complete-ScriptCase($case, [int] $timeoutMilliseconds = 45000) {
     $result
 }
 
-function Invoke-BridgeCase([hashtable] $Parameters = @{}, [hashtable] $Environment = @{}, [string[]] $Pipeline, [switch] $TrackUsage) {
+function Invoke-BridgeCase([hashtable] $Parameters = @{}, [hashtable] $Environment = @{}, [string[]] $Pipeline, [switch] $TrackUsage, [switch] $StrictMode) {
     $options = @{ AsJson = $true }
     if (!$Parameters.ContainsKey('PromptFile') -and !$Pipeline) { $options.Prompt = 'test prompt' }
     foreach ($entry in $Parameters.GetEnumerator()) { $options[$entry.Key] = $entry.Value }
-    Complete-ScriptCase (Start-ScriptCase -Script $bridge -Parameters $options -Environment $Environment -Pipeline $Pipeline -TrackUsage:$TrackUsage)
+    Complete-ScriptCase (Start-ScriptCase -Script $bridge -Parameters $options -Environment $Environment -Pipeline $Pipeline -TrackUsage:$TrackUsage -StrictMode:$StrictMode)
 }
 
 function Invoke-UsageCase([hashtable] $Parameters, [hashtable] $Environment = @{}) {
@@ -185,6 +187,12 @@ function Assert-Argument($report, [string] $flag, [string] $value) {
     $index = [Array]::IndexOf($report.arguments, $flag)
     Assert-True ($index -ge 0 -and $index + 1 -lt $report.arguments.Count) "Missing argument $flag."
     Assert-Equal $report.arguments[$index + 1] $value "value of $flag"
+}
+
+function Assert-ForwardedPrompt($run, [string] $expected) {
+    [void](Read-BridgeResult $run)
+    $bytes = [Convert]::FromBase64String($run.Report.stdin)
+    Assert-True ([string]::Equals($utf8.GetString($bytes), $expected, [StringComparison]::Ordinal)) 'Forwarded UTF-8 prompt differs from the expected text.'
 }
 
 function Assert-TextEffort($run, [string] $effort) {
@@ -243,6 +251,7 @@ function Get-AppxPackage {
 }
 if ($call.HomeDirectory) { Set-Variable -Name HOME -Value $call.HomeDirectory -Force }
 $parameters = $call.Parameters
+if ($call.StrictMode) { Set-StrictMode -Version Latest }
 if ($call.Pipeline) { $call.Pipeline | & $call.Script @parameters }
 else { & $call.Script @parameters }
 exit $LASTEXITCODE
@@ -465,6 +474,11 @@ internal static class MockCodex
         }
     }
 
+    Test-Case 'Bridge source contains only ASCII bytes' {
+        $bytes = [IO.File]::ReadAllBytes($bridge)
+        Assert-Equal ($bytes -gt 0x7F).Count 0 'number of non-ASCII bytes in codex-bridge.ps1'
+    }
+
     Test-Case 'New session arguments and sol defaults' {
         $run = Invoke-BridgeCase @{ Tier = 'sol'; WorkDir = $workingDir; Sandbox = 'workspace-write'; Worktree = $true }
         $json = Read-BridgeResult $run
@@ -628,6 +642,80 @@ internal static class MockCodex
     $chinese = [string][char]0x4E2D + [char]0x6587
     $lines = @(($chinese + ' "double quotes"'), "second line 'single quotes' \")
     $text = $lines -join [Environment]::NewLine
+    $preambleHeader = '[Collaboration defaults - follow unless the prompt below explicitly overrides them]'
+    $languageRule = '- Reply in English (you may read non-English files and quote exact source text when needed).'
+
+    $readOnlyPrefix = @(
+        $preambleHeader
+        $languageRule
+        '- Report concrete findings, verification, and any open decisions or genuine blockers rather than speculative caveats.'
+        ''
+        ''
+    ) -join [Environment]::NewLine
+
+    Test-Case 'Default read-only preamble preserves the UTF-8 prompt after a blank line' {
+        Assert-ForwardedPrompt (Invoke-BridgeCase -Pipeline $lines) ($readOnlyPrefix + $text)
+    }
+
+    Test-Case 'Default preamble preserves the UTF-8 prompt file and its trailing newline' {
+        $path = Join-Path $testRoot 'preamble prompt.txt'
+        $body = $text + "`n"
+        [IO.File]::WriteAllText($path, $body, $utf8)
+        Assert-ForwardedPrompt (Invoke-BridgeCase @{ PromptFile = $path }) ($readOnlyPrefix + $body)
+    }
+
+    Test-Case 'Workspace-write preamble includes the document and genuine-blocker rules' {
+        $expected = @(
+            $preambleHeader
+            $languageRule
+            '- Report concrete findings, changes, verification, and any open decisions or genuine blockers rather than speculative caveats.'
+            '- Do not edit narrative or steering docs (README, AGENTS.md/GEMINI.md, design docs, experiment conclusions, or Chinese docs) unless explicitly asked; return verified facts and metrics instead.'
+            '- Stop only for a genuine blocker that makes the goal impossible or unsafe; otherwise adapt within scope and finish until checks pass.'
+            ''
+            $text
+        ) -join [Environment]::NewLine
+        Assert-ForwardedPrompt (Invoke-BridgeCase @{ Sandbox = 'workspace-write'; Prompt = $text }) $expected
+    }
+
+    Test-Case 'NoPreamble forwards the raw prompt on new sessions' {
+        foreach ($sandbox in 'read-only', 'workspace-write') {
+            Assert-ForwardedPrompt (Invoke-BridgeCase @{ Sandbox = $sandbox; Prompt = $text; NoPreamble = $true }) $text
+        }
+    }
+
+    Test-Case 'Resume forwards the raw prompt with and without NoPreamble' {
+        $parameters = @{ ThreadId = 'previous-thread'; Prompt = $text }
+        Assert-ForwardedPrompt (Invoke-BridgeCase $parameters) $text
+        Assert-ForwardedPrompt (Invoke-BridgeCase ($parameters + @{ NoPreamble = $true })) $text
+    }
+
+    $emptyPromptError = 'Supply a non-empty -Prompt, -PromptFile, or UTF-8 pipeline input.'
+    Test-Case 'Default preamble rejects empty and whitespace-only prompts before launch' {
+        foreach ($blank in '', " `t`r`n") {
+            Assert-InvalidBridge @{ Prompt = $blank } $emptyPromptError
+        }
+    }
+
+    Test-Case 'Default preamble rejects empty and whitespace-only prompt files before launch' {
+        $path = Join-Path $testRoot 'blank prompt.txt'
+        foreach ($blank in '', " `t`r`n") {
+            [IO.File]::WriteAllText($path, $blank, $utf8)
+            Assert-InvalidBridge @{ PromptFile = $path } $emptyPromptError
+        }
+    }
+
+    Test-Case 'Default preamble rejects empty and whitespace-only native stdin before launch' {
+        foreach ($blank in '', " `t`r`n") {
+            $case = Start-ScriptCase -Script $bridge -DirectFileArguments '-AsJson -NoUsageLog' -KeepStdinOpen
+            $bytes = $utf8.GetBytes($blank)
+            $case.Process.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+            $case.Process.StandardInput.Close()
+            $run = Complete-ScriptCase $case
+            Assert-Equal (Read-BridgeResult $run 1).error $emptyPromptError 'empty stdin error'
+            Assert-True ($null -eq $run.Report) 'Blank stdin launched the mock.'
+        }
+    }
+
     $shimEnvironment = @{
         CODEX_EXE_PATH = $null; PATH = $shimDir; ProgramW6432 = $testRoot
         BRIDGE_TEST_LITERAL = 'expanded'; BRIDGE_TEST_APPX_LOCATION = $null
@@ -640,7 +728,7 @@ internal static class MockCodex
         $environment.TEMP = $shimWorkDir
         $environment.TMP = $shimWorkDir
         $environment.BRIDGE_TEST_MODE = 'fallback'
-        $run = Invoke-BridgeCase @{ CodexPath = $cmdShim; WorkDir = $shimWorkDir; Model = $model; Prompt = $prompt } $environment
+        $run = Invoke-BridgeCase @{ CodexPath = $cmdShim; WorkDir = $shimWorkDir; Model = $model; Prompt = $prompt; NoPreamble = $true } $environment
         Assert-Equal (Read-BridgeResult $run).reply $prompt 'UTF-8 reply from JSONL'
         Assert-Equal $run.Report.shim '.cmd' 'explicit shim'
         Assert-Equal $run.Report.stdin ([Convert]::ToBase64String($utf8.GetBytes($prompt))) 'BOM-free prompt bytes'
@@ -655,7 +743,7 @@ internal static class MockCodex
         $environment = $shimEnvironment.Clone()
         foreach ($shim in $cmdShim, $batShim) {
             $environment.PATH = [IO.Path]::GetDirectoryName($shim)
-            $run = Invoke-BridgeCase @{ Prompt = $text; WorkDir = $shimWorkDir } $environment
+            $run = Invoke-BridgeCase @{ Prompt = $text; WorkDir = $shimWorkDir; NoPreamble = $true } $environment
             Assert-Equal (Read-BridgeResult $run).reply $text 'PATH shim reply file'
             Assert-Equal $run.Report.shim ([IO.Path]::GetExtension($shim)) 'PATH shim type'
         }
@@ -716,7 +804,7 @@ internal static class MockCodex
     }
 
     Test-Case 'An unquoted npm dp0 assignment gets a safe installation path and releases its junction' {
-        $run = Invoke-BridgeCase @{ CodexPath = $npmShim; Prompt = $text; WorkDir = $shimWorkDir }
+        $run = Invoke-BridgeCase @{ CodexPath = $npmShim; Prompt = $text; WorkDir = $shimWorkDir; NoPreamble = $true }
         Assert-Equal (Read-BridgeResult $run).reply $text 'npm shim reply'
         Assert-Equal $run.Report.workingDirectory $shimWorkDir 'npm shim working directory'
         Assert-Equal ([IO.Directory]::GetFileSystemEntries($bridgeTemp).Length) 0 'npm temporary files and junctions'
@@ -725,7 +813,7 @@ internal static class MockCodex
         Assert-Equal ([IO.Directory]::GetFileSystemEntries($shimWorkDir).Length) 0 'unsafe TMP leftovers'
     }
     Test-Case 'UTF-8 pipeline input and reply file priority' {
-        $run = Invoke-BridgeCase -Pipeline $lines
+        $run = Invoke-BridgeCase -Parameters @{ NoPreamble = $true } -Pipeline $lines
         $json = Read-BridgeResult $run
         Assert-Equal $run.Report.stdin ([Convert]::ToBase64String($utf8.GetBytes($text))) 'raw stdin bytes'
         Assert-Equal $json.reply $text 'reply file text'
@@ -738,7 +826,7 @@ internal static class MockCodex
     foreach ($option in 'Prompt', 'PromptFile') {
         $value = if ($option -eq 'Prompt') { $openStdinPrompt } else { $openStdinFile }
         Test-Case "Direct -File with -$option exits while redirected stdin stays open" {
-            $arguments = '-AsJson -NoUsageLog -' + $option + ' "' + $value + '"'
+            $arguments = '-AsJson -NoUsageLog -NoPreamble -' + $option + ' "' + $value + '"'
             $case = Start-ScriptCase -Script $bridge -DirectFileArguments $arguments -KeepStdinOpen
             $run = Complete-ScriptCase $case 5000
             Assert-Equal (Read-BridgeResult $run).reply $openStdinPrompt 'explicit prompt reply'
@@ -754,7 +842,7 @@ internal static class MockCodex
     }
 
     Test-Case 'Direct -File reads UTF-8 stdin when no explicit prompt is supplied' {
-        $case = Start-ScriptCase -Script $bridge -DirectFileArguments '-AsJson -NoUsageLog' -KeepStdinOpen
+        $case = Start-ScriptCase -Script $bridge -DirectFileArguments '-AsJson -NoUsageLog -NoPreamble' -KeepStdinOpen
         $bytes = $utf8.GetBytes(($lines -join "`n") + "`n")
         $case.Process.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
         $case.Process.StandardInput.Close()
@@ -764,7 +852,7 @@ internal static class MockCodex
     }
 
     Test-Case 'Direct -File uses the explicit prompt even when native stdin contains text' {
-        $case = Start-ScriptCase -Script $bridge -DirectFileArguments '-AsJson -NoUsageLog -Prompt explicit' -KeepStdinOpen
+        $case = Start-ScriptCase -Script $bridge -DirectFileArguments '-AsJson -NoUsageLog -NoPreamble -Prompt explicit' -KeepStdinOpen
         $case.Process.StandardInput.WriteLine('piped')
         $case.Process.StandardInput.Close()
         $run = Complete-ScriptCase $case 5000
@@ -775,19 +863,19 @@ internal static class MockCodex
         $promptFile = Join-Path $testRoot 'input [prompt].txt'
         $prompt = $text + [Environment]::NewLine
         [IO.File]::WriteAllText($promptFile, $prompt, $utf8)
-        $run = Invoke-BridgeCase @{ PromptFile = $promptFile }
+        $run = Invoke-BridgeCase @{ PromptFile = $promptFile; NoPreamble = $true }
         Assert-Equal $run.Report.stdin ([Convert]::ToBase64String($utf8.GetBytes($prompt))) 'raw stdin bytes'
         Assert-Equal (Read-BridgeResult $run).reply $prompt 'reply text'
         Assert-InvalidBridge @{ PromptFile = $promptFile; Prompt = 'another prompt' } 'Supply only one'
     }
 
     Test-Case 'JSONL fallback uses only the last agent message' {
-        $run = Invoke-BridgeCase @{ Prompt = $text } @{ BRIDGE_TEST_MODE = 'fallback' }
+        $run = Invoke-BridgeCase @{ Prompt = $text; NoPreamble = $true } @{ BRIDGE_TEST_MODE = 'fallback' }
         Assert-Equal (Read-BridgeResult $run).reply $text 'JSONL fallback text'
     }
 
     Test-Case 'Final turn.failed overrides an earlier agent message and a zero child exit' {
-        $run = Invoke-BridgeCase @{ AsJson = $false } @{ BRIDGE_TEST_MODE = 'progress-then-failure' }
+        $run = Invoke-BridgeCase @{ AsJson = $false } @{ BRIDGE_TEST_MODE = 'progress-then-failure' } -StrictMode
         Assert-Equal $run.ExitCode 1 'bridge exit code'
         $lines = $run.Output.TrimEnd() -split '\r?\n'
         Assert-Equal $lines[0] 'STATUS: error' 'text status'
@@ -796,13 +884,15 @@ internal static class MockCodex
     }
 
     Test-Case 'A final error event overrides a nonempty reply file and a zero child exit' {
-        $run = Invoke-BridgeCase @{} @{ BRIDGE_TEST_MODE = 'fatal-error' }
+        $run = Invoke-BridgeCase @{} @{ BRIDGE_TEST_MODE = 'fatal-error' } -StrictMode
         Assert-Equal (Read-BridgeResult $run 1).error 'fatal stream error' 'fatal error message'
     }
 
-    Test-Case 'A completed turn recovers from an earlier error event' {
-        $run = Invoke-BridgeCase @{ Prompt = 'recovered reply' } @{ BRIDGE_TEST_MODE = 'recovered' }
-        Assert-Equal (Read-BridgeResult $run).reply 'recovered reply' 'successful final reply'
+    foreach ($strictMode in $false, $true) {
+        Test-Case "A completed turn recovers from an earlier error event (strict mode: $strictMode)" {
+            $run = Invoke-BridgeCase @{ Prompt = 'recovered reply'; NoPreamble = $true } @{ BRIDGE_TEST_MODE = 'recovered' } -StrictMode:$strictMode
+            Assert-Equal (Read-BridgeResult $run).reply 'recovered reply' 'successful final reply'
+        }
     }
 
     foreach ($mode in 'failed-then-empty', 'completed-then-empty') {
@@ -842,7 +932,7 @@ internal static class MockCodex
     }
 
     Test-Case 'Plain text success and error envelopes' {
-        $run = Invoke-BridgeCase @{ AsJson = $false; Prompt = $text }
+        $run = Invoke-BridgeCase @{ AsJson = $false; Prompt = $text; NoPreamble = $true }
         Assert-Equal $run.ExitCode 0 'plain text success exit code'
         Assert-True ($run.Output.StartsWith('STATUS: ok') -and $run.Output.Contains("--- REPLY ---" + [Environment]::NewLine + $text)) 'Invalid text success envelope.'
         $run = Invoke-BridgeCase @{ AsJson = $false; Tier = 'invalid' }
@@ -851,15 +941,15 @@ internal static class MockCodex
     }
 
     Test-Case 'Streams over 12 MB of JSONL and returns only the final reply' {
-        $run = Invoke-BridgeCase @{ Prompt = 'volume reply' } @{ BRIDGE_TEST_MODE = 'volume' }
+        $run = Invoke-BridgeCase @{ Prompt = 'volume reply'; NoPreamble = $true } @{ BRIDGE_TEST_MODE = 'volume' }
         Assert-Equal (Read-BridgeResult $run).reply 'volume reply' 'large-stream final reply'
         Assert-True ($run.Output.Length -lt 512) 'Large-stream output included mock tool logs.'
     }
 
     Test-Case 'Concurrent calls isolate prompts, replies, and temporary files' {
         $environment = @{ BRIDGE_TEST_MODE = 'parallel' }
-        $first = Start-ScriptCase $bridge @{ Prompt = 'first reply'; AsJson = $true } $environment
-        $second = Start-ScriptCase $bridge @{ Prompt = 'second reply'; AsJson = $true } $environment
+        $first = Start-ScriptCase $bridge @{ Prompt = 'first reply'; AsJson = $true; NoPreamble = $true } $environment
+        $second = Start-ScriptCase $bridge @{ Prompt = 'second reply'; AsJson = $true; NoPreamble = $true } $environment
         $runs = @((Complete-ScriptCase $first), (Complete-ScriptCase $second))
         Assert-Equal (Read-BridgeResult $runs[0]).reply 'first reply' 'first concurrent reply'
         Assert-Equal (Read-BridgeResult $runs[1]).reply 'second reply' 'second concurrent reply'

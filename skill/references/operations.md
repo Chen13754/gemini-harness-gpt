@@ -37,9 +37,9 @@ Resolve scripts relative to the skill root (`./scripts/codex-bridge.ps1` and `./
 Inspect repo layout and test entry points. Return paths and facts only.
 '@ | & "<SKILL_DIR>\scripts\codex-bridge.ps1" -WorkDir "<PROJECT_DIR>" -Tier sol -Sandbox read-only -TimeoutSeconds 300
 
-# Isolated milestone audit (fresh astra / read-only)
+# Independent milestone review (fresh astra / read-only)
 @'
-Audit the recent changes for bugs, edge cases, and security issues. Report concrete findings with file/line evidence.
+Review the recent changes for real bugs, broken assumptions, or practical risks. Report concrete findings with file/line evidence.
 '@ | & "<SKILL_DIR>\scripts\codex-bridge.ps1" -WorkDir "<PROJECT_DIR>" -Tier astra -Sandbox read-only -TimeoutSeconds 600
 
 # Resume an existing thread serially (never pass -Sandbox)

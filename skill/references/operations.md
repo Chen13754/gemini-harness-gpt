@@ -16,7 +16,7 @@ Resolve scripts relative to the skill root (`./scripts/codex-bridge.ps1` and `./
 | `-WorkDir <dir>` | Working directory for Codex (defaults to `.`; always pass explicitly on new write sessions). |
 | `-Sandbox read-only\|workspace-write` | Sandbox for **new** sessions only; rejected when `-ThreadId` is set. |
 | `-ThreadId <id>` | Resume an existing thread serially (supports changing tier, model, or effort). |
-| `-TimeoutSeconds <int>` | Kill the Codex process tree after N seconds (`0` = unlimited). Use `600`–`900` for heavy jobs. |
+| `-TimeoutSeconds <int>` | Optional hard-kill ceiling in seconds (`0` = unlimited, default). Omit for normal/heavy jobs; set only when a strict cap is explicitly wanted. |
 | `-Worktree` | Pass `--worktree` for isolated concurrent writes in a Git repo (**new** sessions only; rejected with `-ThreadId`). |
 | `-Prompt <text>` / `-PromptFile <path>` | Prompt input alternatives to UTF-8 pipeline input (`@'...'@`). |
 | `-CodexPath <path>` | Explicit path to `codex.exe`, `codex.cmd`, or `.bat`. |
@@ -35,17 +35,17 @@ Resolve scripts relative to the skill root (`./scripts/codex-bridge.ps1` and `./
 # L1 read-only recon (sol / read-only)
 @'
 Inspect repo layout and test entry points. Return paths and facts only.
-'@ | & "<SKILL_DIR>\scripts\codex-bridge.ps1" -WorkDir "<PROJECT_DIR>" -Tier sol -Sandbox read-only -TimeoutSeconds 300
+'@ | & "<SKILL_DIR>\scripts\codex-bridge.ps1" -WorkDir "<PROJECT_DIR>" -Tier sol -Sandbox read-only
 
 # Independent milestone review (fresh astra / read-only)
 @'
 Review the recent changes for real bugs, broken assumptions, or practical risks. Report concrete findings with file/line evidence.
-'@ | & "<SKILL_DIR>\scripts\codex-bridge.ps1" -WorkDir "<PROJECT_DIR>" -Tier astra -Sandbox read-only -TimeoutSeconds 600
+'@ | & "<SKILL_DIR>\scripts\codex-bridge.ps1" -WorkDir "<PROJECT_DIR>" -Tier astra -Sandbox read-only
 
 # Resume an existing thread serially (never pass -Sandbox)
 @'
 Follow-up instructions or escalation details.
-'@ | & "<SKILL_DIR>\scripts\codex-bridge.ps1" -WorkDir "<PROJECT_DIR>" -ThreadId "<THREAD_ID>" -Tier astra -TimeoutSeconds 600
+'@ | & "<SKILL_DIR>\scripts\codex-bridge.ps1" -WorkDir "<PROJECT_DIR>" -ThreadId "<THREAD_ID>" -Tier astra
 ```
 
 ## 2. On-Demand Token Usage Queries (`codex-usage.ps1`)
@@ -74,7 +74,7 @@ Even separate subdirectories inside one Git repo share `.git/index`, branch refs
 
 ## 4. Timeouts, Failures & Safe Retries
 
-- Run heavy Codex tasks asynchronously with generous timeouts (`-TimeoutSeconds 600` to `900` plus matching host wait timeout).
+- Run heavy Codex tasks asynchronously and **omit `-TimeoutSeconds`** by default (`0` = unlimited) so long `xhigh` builds or audits finish cleanly instead of being hard-killed near completion. Use the host runner's non-destructive notification timeout (e.g., 600–900s) to check in on progress, and only stop a task manually if workspace files and logs show a genuine stall (or pass `-TimeoutSeconds` when a strict cap is explicitly requested).
 - Inspect both exit code/stderr and `STATUS`: PowerShell parameter-binding errors fail before `-AsJson` can emit JSON.
 - `STATUS: ok` only confirms clean CLI exit — always verify the reply actually meets acceptance criteria.
 - On `STATUS: error`, read `--- ERROR ---` and diagnose plainly.

@@ -68,10 +68,10 @@ Pass Chinese or code prompts via PowerShell single-quoted here-strings (`@'...'@
 @'
 Goal, scope & boundaries (keep narrative docs for Gemini), done criteria,
 and clear report of changes and verification.
-'@ | & "<SKILL_DIR>\scripts\codex-bridge.ps1" -WorkDir "<PROJECT_DIR>" -Tier astra -Sandbox workspace-write -TimeoutSeconds 600
+'@ | & "<SKILL_DIR>\scripts\codex-bridge.ps1" -WorkDir "<PROJECT_DIR>" -Tier astra -Sandbox workspace-write
 ```
 
 - **Resume**: Pass `-ThreadId "<ID>"` (optionally switching `-Tier`/`-Model`/`-ReasoningEffort`), and **never** pass `-Sandbox`.
 - **On-demand reference**: Read [operations.md](./references/operations.md) whenever you need full flags, token-usage queries (`codex-usage.ps1`), `-Worktree` merge steps, retry/failure recovery, Windows troubleshooting, or Light-Gemini details.
 - **Host & sandbox boundaries**: Run both scripts outside sandbox restrictions when host access is blocked. Codex's `workspace-write` sandbox keeps `.git/` read-only and blocks external network calls, so Gemini should run Git writes (`git add`, `commit`, `checkout`, `push`) and blocked network/auth commands (`gh`, external downloads) directly (with user authorization) instead of routing them through Codex.
-- **Verify results**: Run heavy jobs asynchronously and check that the reply actually satisfies the task (not just `STATUS: ok`). See [operations.md](./references/operations.md) for retry and troubleshooting steps.
+- **Verify results**: Run heavy jobs asynchronously and omit `-TimeoutSeconds` by default (use the host runner's non-destructive wakeup notification to check in instead of hard-killing long `xhigh` runs). Always verify the reply actually satisfies the task (not just `STATUS: ok`); see [operations.md](./references/operations.md) for retry and troubleshooting steps.

@@ -26,7 +26,7 @@ Prioritize **high-quality, efficient delivery**; keep Gemini's context lean as a
   - Route work between `sol` and `astra`, manage threads, and read targeted files directly when planning (just avoid re-reading large repos repeatedly).
 
 - **Codex `sol` & `astra` — Routing by Ambiguity & Subtle-Bug Risk** (not line count):
-  - **L1 Mechanical** (clear path, obvious failures): repo recon, boilerplate/bulk renames, env setup, local Git/file ops, running tests/lint/scans, doc-vs-code checks, raw data/metric exports.
+  - **L1 Mechanical** (clear path, obvious failures): repo recon, boilerplate/bulk renames, env setup, read-only Git checks, file ops, running tests/lint/scans, doc-vs-code checks, raw data/metric exports.
   - **L2 Standard Engineering** (clear goal & interface, testable): routine feature modules, standard refactors, module unit tests, applying explicit fix lists.
   - **L3 High-Ambiguity / Subtle-Risk** (even if small): research design & feasibility, data/metric methodology, root-cause debugging, core algorithms/concurrency/security, independent milestone audits.
   - **Rich mode (default)**: `L1 -> sol`, `L2 + L3 -> astra`.
@@ -48,7 +48,7 @@ Prioritize **high-quality, efficient delivery**; keep Gemini's context lean as a
    - **Report**: Ask for findings, changes, verification, and risks clearly and naturally — do not pressure Codex for cramped brevity.
 
 4. **Language boundary & clear prose**:
-   - **English for Codex, user's language for humans**: By default, keep all Gemini <-> Codex briefs, Codex reports, code comments, docstrings, tests, and schemas in **English** (Codex may read non-English files and quote exact source strings only when needed). Communicate with the user and write narrative docs in the user's language (e.g., Chinese). In Chinese-led projects this forms a clean boundary: Chinese docs belong to Gemini and English code-adjacent artifacts belong to Codex — while `AGENTS.md`/`GEMINI.md`, public `README.md`, and paper/user-facing prose remain Gemini-owned even when written in English.
+   - **English for Codex, user's language for humans**: By default, keep all Gemini <-> Codex briefs, Codex reports, code comments, docstrings, tests, and schemas in **English** (explicitly ask Codex to reply in English; Codex may read non-English files and quote exact source strings only when needed). Communicate with the user and write narrative docs in the user's language (e.g., Chinese). In Chinese-led projects this forms a clean boundary: Chinese docs belong to Gemini and English code-adjacent artifacts belong to Codex — while `AGENTS.md`/`GEMINI.md`, public `README.md`, and paper/user-facing prose remain Gemini-owned even when written in English.
    - **Lossless facts, natural voice**: Preserve exact numbers, metrics, paths, and real errors both ways, and use standard domain/research terms directly without over-explaining them (e.g., `AUROC`, `KL`). Never copy Codex's phrasing verbatim into chat replies or project docs — express conclusions in clear, natural sentences without slash chains (`A/B/C`), dense noun stacks, coined shorthand, unexplained local acronyms, or irrelevant low-level trivia.
 
 5. **Independent milestone review**: After a substantive module or deliverable finishes (built by either `sol` or `astra`), run **one fresh read-only `astra` session** to catch real bugs and practical risks. Skip for small or straightforward tweaks.
@@ -73,5 +73,5 @@ and clear report of changes and verification.
 
 - **Resume**: Pass `-ThreadId "<ID>"` (optionally switching `-Tier`/`-Model`/`-ReasoningEffort`), and **never** pass `-Sandbox`.
 - **On-demand reference**: Read [operations.md](./references/operations.md) whenever you need full flags, token-usage queries (`codex-usage.ps1`), `-Worktree` merge steps, retry/failure recovery, Windows troubleshooting, or Light-Gemini details.
-- **Host & sandbox boundaries**: Run both scripts outside sandbox restrictions when host access is blocked. If a single remote or network command (`git push`, `gh`, external download) is blocked by Codex's sandbox, Gemini runs that one command directly (with user authorization) instead of retrying in Codex.
+- **Host & sandbox boundaries**: Run both scripts outside sandbox restrictions when host access is blocked. Codex's `workspace-write` sandbox keeps `.git/` read-only and blocks external network calls, so Gemini should run Git writes (`git add`, `commit`, `checkout`, `push`) and blocked network/auth commands (`gh`, external downloads) directly (with user authorization) instead of routing them through Codex.
 - **Verify results**: Run heavy jobs asynchronously and check that the reply actually satisfies the task (not just `STATUS: ok`). See [operations.md](./references/operations.md) for retry and troubleshooting steps.

@@ -19,7 +19,7 @@ Most multi-agent templates assume a single smart planner micromanaging weak, che
 flowchart TD
     U["User (Single Chat Window)"] <--> G["Gemini in Antigravity\nIdeation · Narrative Docs · Routing"]
     G -->|"4-Part Handoff Brief\n(via codex-bridge.ps1)"| A["Codex Tier: astra (xhigh)\nCoding (Rich default) · Research · Hard Bugs · Audits"]
-    G -->|"4-Part Handoff Brief\n(via codex-bridge.ps1)"| S["Codex Tier: sol (xhigh)\nEnv Setup · Local Git · Checks (+ Routine Code in Saver)"]
+    G -->|"4-Part Handoff Brief\n(via codex-bridge.ps1)"| S["Codex Tier: sol (xhigh)\nEnv Setup · Read-Only Git · Checks (+ Routine Code in Saver)"]
     A -.->|"Milestone Complete -> Fresh Isolated Read-Only Session"| A2["Fresh Read-Only astra\nIndependent Audit"]
     S -.->|"Milestone Complete / Escalation"| A
     S -->|"Full Final Reply + THREAD_ID"| G
@@ -32,7 +32,7 @@ flowchart TD
 - **On-Demand Global Skill with Progressive Disclosure**: Inactive by default (near-zero context overhead). Saying *"Enable Codex partner"* / *"开启 Codex 协作"* activates the concise `SKILL.md` handbook for the conversation, while low-frequency flags, worktree delivery steps, and troubleshooting stay tucked inside `references/operations.md` until needed. You can also ask for a one-off Codex task or a token-usage check without switching the whole session.
 - **Narrative Docs Stay in Gemini's Voice**: Gemini writes human-facing and cross-session documents (`README.md`, `AGENTS.md`/`GEMINI.md`, design docs, experiment summaries) using Codex's verified facts, metrics, and code-adjacent comments/schemas — preventing Codex shorthand from drifting future conversations.
 - **3-Layer Task Routing + Two Quota Modes (Rich vs. Saver)**: Work is routed by **ambiguity** and **subtle-bug risk** (not line count):
-  - **L1 Mechanical** (always `sol`): repo recon, boilerplate/bulk renames, workspace setup, local Git/file ops, running tests/lint/scans, doc-vs-code checks, raw data/metric exports.
+  - **L1 Mechanical** (always `sol`): repo recon, boilerplate/bulk renames, workspace setup, read-only Git checks, file ops, running tests/lint/scans, doc-vs-code checks, raw data/metric exports.
   - **L2 Standard Engineering** (`astra` in **Rich mode [default]**; `sol` in **Saver mode**): routine feature modules, standard refactors, module unit tests, applying explicit fix lists.
   - **L3 High-Ambiguity / Subtle-Risk** (always `astra`): research design & feasibility, data/metric methodology, tricky root-cause bugs, core algorithms/concurrency/security, and isolated milestone audits.
 - **Flexible Design Modes (Strong vs. Light Gemini)**: On first activation in collaboration mode, Gemini briefly states the active modes, models, and effort so you can override anytime:
@@ -95,7 +95,7 @@ Out of the box, the two semantic tiers map to:
 | Tier (`-Tier`) | Default Model | Default Effort | Rich Mode (Default) | Saver Mode (Quota-Tight) |
 | :--- | :--- | :--- | :--- | :--- |
 | `astra` | `gpt-6.2-astra` | `xhigh` | **L2 + L3**: Standard engineering, module tests, audit fixes, research, data/metrics, subtle/hard bugs, isolated audits | **L3 only**: High-ambiguity or subtle-risk work (research, data/metrics, core algorithms/concurrency/security, hard bugs, isolated audits) |
-| `sol` | `gpt-6.2-sol` | `xhigh` | **L1 only**: Repo recon, boilerplate/bulk renames, workspace setup, local Git/file ops, checks/scans, raw data exports | **L1 + L2**: All L1 mechanical work **plus** routine features, standard refactors, module tests, and explicit fix lists |
+| `sol` | `gpt-6.2-sol` | `xhigh` | **L1 only**: Repo recon, boilerplate/bulk renames, workspace setup, read-only Git checks, file ops, checks/scans, raw data exports | **L1 + L2**: All L1 mechanical work **plus** routine features, standard refactors, module tests, and explicit fix lists |
 
 You can customize modes and models in **three ways**:
 

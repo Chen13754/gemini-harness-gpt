@@ -88,7 +88,7 @@ Even separate subdirectories inside one Git repo share `.git/index`, branch refs
   ```
 - **`Codex was not found`**: Run outside sandboxed shell restrictions (AppX/WindowsApps discovery needs host access), or pass `-CodexPath` / set `CODEX_EXE_PATH` to `codex.exe`, `codex.cmd`, or `.bat`.
 - **PowerShell 5.1 prompt quoting**: Always use single-quoted here-strings (`@'...'@`) or UTF-8 `-PromptFile`. Never pass Chinese or code prompts in inline `"..."` (expands `$vars`/backticks and breaks on Chinese curly quotes `“”`).
-- **Sandbox / network blocks**: Prefer keeping dependencies inside the project. When a single command (download, external install, `git push`, `gh`) is blocked by Codex's sandbox/network limits, do not escalate `sol` to `astra` — Gemini runs that single command directly with user authorization and hands the result back.
+- **Sandbox / `.git/` / network blocks**: Prefer keeping dependencies inside the project (and on Windows, install shared runtimes such as Python in a system-wide directory like `C:\Program Files\` so Codex's elevated sandbox can access them). Codex's `workspace-write` sandbox locks `.git/` read-only and blocks outbound network calls — do not escalate `sol` to `astra` for these; Gemini runs Git writes (`git add`, `commit`, `checkout`, `push`) and single blocked commands (`gh`, external downloads) directly with user authorization and hands any needed result back.
 
 ## 6. Light-Gemini Mode Details
 

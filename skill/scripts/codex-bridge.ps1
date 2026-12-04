@@ -424,20 +424,28 @@ try {
     }
     $hasPrompt = $PSBoundParameters.ContainsKey('Prompt')
     $hasFile = $PSBoundParameters.ContainsKey('PromptFile')
-    # powershell.exe -File also sets ExpectingInput when redirected stdin is empty.
-    # Let ConsoleHost finish decoding that pipeline; racing its reader loses data.
-    $records = @($input)
+    # A literal $input reference tells PS 5.1 ConsoleHost to pump -File stdin
+    # to EOF, even if that branch never runs. Look up only the PowerShell records.
+    $records = @($ExecutionContext.SessionState.PSVariable.GetValue('input'))
+    # Direct -File can report ExpectingInput for the OS handle alone.
+    $directFile = $Host.Name -eq 'ConsoleHost' -and !$MyInvocation.Line -and $MyInvocation.PipelinePosition -eq 1
     if (([int]$hasPrompt + [int]$hasFile + [int]($records.Count -gt 0)) -gt 1) {
         throw 'Supply only one of -Prompt, -PromptFile, or pipeline input.'
     }
     if ($hasFile) {
         $file = Get-Item -LiteralPath $PromptFile
         $Prompt = [IO.File]::ReadAllText($file.FullName, $utf8)
-    } elseif (!$hasPrompt -and $MyInvocation.ExpectingInput) {
+    } elseif (!$hasPrompt -and ($records.Count -or ($MyInvocation.ExpectingInput -and !$directFile))) {
         $Prompt = $records -join $newline
     } elseif (!$hasPrompt -and [Console]::IsInputRedirected) {
         $reader = [IO.StreamReader]::new([Console]::OpenStandardInput(), $utf8, $false)
-        try { $Prompt = $reader.ReadToEnd() } finally { $reader.Dispose() }
+        try {
+            if ($MyInvocation.ExpectingInput) {
+                # Preserve the line endings produced by ConsoleHost's pipeline reader.
+                $records = while ($null -ne ($line = $reader.ReadLine())) { $line }
+                $Prompt = $records -join $newline
+            } else { $Prompt = $reader.ReadToEnd() }
+        } finally { $reader.Dispose() }
         if ($Prompt.StartsWith([string][char]0xFEFF, [StringComparison]::Ordinal)) { $Prompt = $Prompt.Substring(1) }
     }
     if ([string]::IsNullOrWhiteSpace($Prompt)) { throw 'Supply a non-empty -Prompt, -PromptFile, or UTF-8 pipeline input.' }

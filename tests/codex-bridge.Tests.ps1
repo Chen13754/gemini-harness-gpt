@@ -65,7 +65,9 @@ function Start-ScriptCase {
         [hashtable] $Environment = @{},
         [string[]] $Pipeline,
         [string] $HomeDirectory = $isolatedHome,
-        [switch] $TrackUsage
+        [switch] $TrackUsage,
+        [string] $DirectFileArguments,
+        [switch] $KeepStdinOpen
     )
 
     if (!$HomeDirectory) { $HomeDirectory = $isolatedHome }
@@ -77,17 +79,20 @@ function Start-ScriptCase {
     $invocationFile = Join-Path $testRoot "$id.clixml"
     $reportFile = Join-Path $testRoot "$id.json"
     $mockReports.Add($reportFile)
-    Export-Clixml -LiteralPath $invocationFile -InputObject @{
-        Script = $Script
-        Parameters = $Parameters
-        Pipeline = $Pipeline
-        HomeDirectory = $HomeDirectory
-    }
-
     $process = [Diagnostics.Process]::new()
     $start = $process.StartInfo
     $start.FileName = $windowsPowerShell
-    $start.Arguments = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $runner + '"'
+    if ($DirectFileArguments) {
+        $start.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $Script + '" ' + $DirectFileArguments
+    } else {
+        Export-Clixml -LiteralPath $invocationFile -InputObject @{
+            Script = $Script
+            Parameters = $Parameters
+            Pipeline = $Pipeline
+            HomeDirectory = $HomeDirectory
+        }
+        $start.Arguments = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $runner + '"'
+    }
     $start.WorkingDirectory = $workingDir
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
@@ -113,7 +118,7 @@ function Start-ScriptCase {
     }
     [void]$process.Start()
     $children.Add($process)
-    $process.StandardInput.Close()
+    if (!$KeepStdinOpen) { $process.StandardInput.Close() }
     [pscustomobject]@{
         Process = $process
         Output = $process.StandardOutput.ReadToEndAsync()
@@ -122,8 +127,11 @@ function Start-ScriptCase {
     }
 }
 
-function Complete-ScriptCase($case) {
-    if (!$case.Process.WaitForExit(45000)) { throw 'Test PowerShell process exceeded 45 seconds.' }
+function Complete-ScriptCase($case, [int] $timeoutMilliseconds = 45000) {
+    if (!$case.Process.WaitForExit($timeoutMilliseconds)) {
+        $case.Process.Kill()
+        throw "Test PowerShell process exceeded $timeoutMilliseconds ms."
+    }
     if (![Threading.Tasks.Task]::WaitAll(@($case.Output, $case.Errors), 5000)) {
         throw 'Test PowerShell process did not close its output pipes.'
     }
@@ -722,6 +730,45 @@ internal static class MockCodex
         Assert-Equal $run.Report.stdin ([Convert]::ToBase64String($utf8.GetBytes($text))) 'raw stdin bytes'
         Assert-Equal $json.reply $text 'reply file text'
         Assert-True (![IO.File]::Exists($run.Report.outputFile)) 'Reply file was not removed.'
+    }
+
+    $openStdinPrompt = "$chinese open stdin"
+    $openStdinFile = Join-Path $testRoot 'open stdin prompt.txt'
+    [IO.File]::WriteAllText($openStdinFile, $openStdinPrompt, $utf8)
+    foreach ($option in 'Prompt', 'PromptFile') {
+        $value = if ($option -eq 'Prompt') { $openStdinPrompt } else { $openStdinFile }
+        Test-Case "Direct -File with -$option exits while redirected stdin stays open" {
+            $arguments = '-AsJson -NoUsageLog -' + $option + ' "' + $value + '"'
+            $case = Start-ScriptCase -Script $bridge -DirectFileArguments $arguments -KeepStdinOpen
+            $run = Complete-ScriptCase $case 5000
+            Assert-Equal (Read-BridgeResult $run).reply $openStdinPrompt 'explicit prompt reply'
+            Assert-Equal $run.Report.stdin ([Convert]::ToBase64String($utf8.GetBytes($openStdinPrompt))) 'mock stdin bytes'
+        }
+        Test-Case "PowerShell pipeline plus -$option is rejected while redirected stdin stays open" {
+            $parameters = @{ AsJson = $true; $option = $value }
+            $case = Start-ScriptCase -Script $bridge -Parameters $parameters -Pipeline 'another prompt' -KeepStdinOpen
+            $run = Complete-ScriptCase $case 5000
+            Assert-True ((Read-BridgeResult $run 1).error.Contains('Supply only one')) 'Missing prompt source conflict.'
+            Assert-True ($null -eq $run.Report) 'Conflicting prompts launched the mock.'
+        }
+    }
+
+    Test-Case 'Direct -File reads UTF-8 stdin when no explicit prompt is supplied' {
+        $case = Start-ScriptCase -Script $bridge -DirectFileArguments '-AsJson -NoUsageLog' -KeepStdinOpen
+        $bytes = $utf8.GetBytes(($lines -join "`n") + "`n")
+        $case.Process.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+        $case.Process.StandardInput.Close()
+        $run = Complete-ScriptCase $case 5000
+        Assert-Equal (Read-BridgeResult $run).reply $text 'piped UTF-8 reply'
+        Assert-Equal $run.Report.stdin ([Convert]::ToBase64String($utf8.GetBytes($text))) 'mock stdin bytes'
+    }
+
+    Test-Case 'Direct -File uses the explicit prompt even when native stdin contains text' {
+        $case = Start-ScriptCase -Script $bridge -DirectFileArguments '-AsJson -NoUsageLog -Prompt explicit' -KeepStdinOpen
+        $case.Process.StandardInput.WriteLine('piped')
+        $case.Process.StandardInput.Close()
+        $run = Complete-ScriptCase $case 5000
+        Assert-Equal (Read-BridgeResult $run).reply 'explicit' 'explicit prompt reply'
     }
 
     Test-Case 'UTF-8 prompt file preserves line breaks, quotes and trailing newline' {

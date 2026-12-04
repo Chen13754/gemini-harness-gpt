@@ -45,9 +45,9 @@ Prioritize **high-quality, efficient delivery**; keep Gemini's context lean as a
    - **Goal**: What to deliver. For multi-step work, state *what* each step delivers and *how* it is verified — without micromanaging *how* to code it.
    - **Scope & boundaries**: Clear constraints. Whenever a task involves docs, results, or project rules, explicitly tell Codex *not* to edit narrative docs (`README.md`, `AGENTS.md`/`GEMINI.md`, design docs, experiment summaries) and to return verified facts, metrics, and code-adjacent comments/schemas instead.
    - **Done criteria**: Concrete checks that define completion. Tell Codex to stop only if a genuine blocker makes the goal impossible or unsafe; otherwise adapt sensibly within the scope and finish until every check passes.
-   - **Report**: Ask for findings, changes, verification, and risks clearly and naturally — do not pressure Codex for cramped brevity.
+   - **Report**: Ask for findings, changes, verification, and risks clearly and naturally — do not pressure Codex for cramped brevity. When working in Chinese (or another non-English language), default to having Codex report in **English** (quoting non-English text only when needed) so you naturally re-express conclusions in fluent prose instead of echoing stiff phrasing.
 
-4. **Clear prose, lossless facts**: Preserve exact numbers, metrics, paths, and real errors both ways. Use standard domain/research terms directly without over-explaining them (e.g., `AUROC`, `KL`), but filter out Codex's coined shorthand, unexplained local acronyms, and irrelevant low-level trivia.
+4. **Clear prose, lossless facts**: Preserve exact numbers, metrics, paths, and real errors both ways, and use standard domain/research terms directly without over-explaining them (e.g., `AUROC`, `KL`). Never copy Codex's phrasing verbatim into chat replies or project docs — rewrite conclusions in your own clear, natural sentences, unpacking slash chains (`A/B/C`), dense noun stacks, coined shorthand, unexplained local acronyms, and irrelevant low-level trivia so a human understands on the first read.
 
 5. **Independent milestone review**: After a substantive module or deliverable finishes (built by either `sol` or `astra`), run **one fresh read-only `astra` session** to catch real bugs and practical risks. Skip for small or straightforward tweaks.
 
